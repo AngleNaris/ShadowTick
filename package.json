@@ -1,0 +1,68 @@
+{
+  "name": "shadowtick",
+  "version": "0.1.10",
+  "private": true,
+  "type": "module",
+  "main": "desktop/main.cjs",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "test:media-analysis": "node --experimental-strip-types scripts/check-media-analysis.mjs",
+    "test:timing-conflicts": "node --experimental-strip-types scripts/check-timing-conflicts.mjs",
+    "preview": "vite preview",
+    "desktop:open": "node scripts/open-desktop.cjs",
+    "desktop:start": "npm run build && electron .",
+    "desktop:dist": "npm run build && npm run ai:cuda-runtime && npm run ai:bundle && electron-builder --win nsis",
+    "ai:setup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-ai.ps1",
+    "ai:cuda-runtime": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-cuda-runtime.ps1",
+    "ai:models": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-ai-models.ps1",
+    "ai:bundle": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-ai.ps1"
+  },
+  "dependencies": {
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.3",
+    "electron": "^44.0.0",
+    "electron-builder": "^26.15.3",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.10"
+  },
+  "build": {
+    "appId": "com.shadowtick.desktop",
+    "productName": "ShadowTick",
+    "asar": true,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "desktop/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "build/ai-sidecar/shadowtick-ai.exe",
+        "to": "ai-sidecar/shadowtick-ai.exe"
+      },
+      {
+        "from": "build/icon.ico",
+        "to": "app-icon.ico"
+      }
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "artifactName": "ShadowTick-Setup-${version}.${ext}",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico"
+    }
+  }
+}
