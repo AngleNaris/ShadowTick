@@ -45,6 +45,9 @@ const MODEL_PREVIEW = [
   { id: 'separator' as const, name: 'Kim Vocal 2', description: '人声分离', size: 66807219, ready: false, required: true },
   { id: 'whisper' as const, name: 'Whisper 多语种字符识别', description: '中 / 英 / 日 / 韩共享识别核心', size: 1621665983, ready: false, required: true, languages: ['zh', 'en', 'ja', 'ko'] as const },
   { id: 'sofa' as const, name: 'SOFA 普通话歌声对齐', description: '普通话歌声强制对齐（可选精修）', size: 376818394, ready: false, required: false, languages: ['zh'] as const },
+  { id: 'sofa-en' as const, name: 'SOFA 英语歌声对齐', description: '英语歌声强制对齐（tgm_en_v100）', size: 409457500, ready: false, required: false, languages: ['en'] as const },
+  { id: 'sofa-ja' as const, name: 'SOFA 日语歌声对齐', description: '日语歌声强制对齐（v0.0.2 Beta）', size: 1128843230, ready: false, required: false, languages: ['ja'] as const },
+  { id: 'sofa-ko' as const, name: 'SOFA 韩语歌声对齐', description: '韩语歌声音素对齐（v0.0.1 Beta）', size: 1122223651, ready: false, required: false, languages: ['ko'] as const },
 ]
 const LANGUAGE_LABELS = {
   zh: '中文',

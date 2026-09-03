@@ -43,7 +43,7 @@ export interface DesktopUpdateStatus {
 }
 
 export interface DesktopModelPackage {
-  id: 'separator' | 'whisper' | 'sofa'
+  id: 'separator' | 'whisper' | 'sofa' | 'sofa-en' | 'sofa-ja' | 'sofa-ko'
   name: string
   description: string
   size: number

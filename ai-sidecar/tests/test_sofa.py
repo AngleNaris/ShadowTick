@@ -13,11 +13,55 @@ from shadowtick_ai.sofa import (
     _AlignmentRange,
     _build_alignment_ranges,
     _read_sofa_alignments,
+    _to_english_tokens,
+    _to_japanese_tokens,
+    _to_korean_tokens,
+    _to_pinyin_tokens,
     refine_with_sofa,
 )
 
 
 class SofaRangeTests(unittest.TestCase):
+    def test_language_tokenizers_match_model_contracts(self) -> None:
+        self.assertEqual(
+            _to_english_tokens("We don't stop", {"we", "don't", "stop"}),
+            ("we", "don't", "stop"),
+        )
+        self.assertEqual(
+            _to_japanese_tokens(
+                "がっこう",
+                {"a", "ga", "cl", "ko", "u", "N"},
+            ),
+            ("ga", "cl", "ko", "u"),
+        )
+        self.assertEqual(
+            _to_korean_tokens(
+                "별빛",
+                {"b", "y", "eo", "L", "i", "T"},
+            ),
+            ("b", "y", "eo", "L", "b", "i", "T"),
+        )
+
+    def test_language_tokenizers_reject_partial_mappings(self) -> None:
+        self.assertEqual(
+            _to_english_tokens("We don't stop", {"we", "don't"}),
+            (),
+        )
+        self.assertEqual(
+            _to_japanese_tokens("がっこう", {"ga", "cl", "u"}),
+            (),
+        )
+        self.assertEqual(
+            _to_korean_tokens("별빛", {"b", "y", "eo", "L", "i"}),
+            (),
+        )
+
+    def test_pinyin_tokenizer_ignores_punctuation(self) -> None:
+        self.assertEqual(
+            _to_pinyin_tokens("星河，", {"xing", "he"}),
+            ("xing", "he"),
+        )
+
     def test_anchor_ranges_cover_each_line_once(self) -> None:
         lines = [
             {"id": "a", "text": "星河"},
@@ -204,7 +248,7 @@ class SofaRangeTests(unittest.TestCase):
         ])
         self.assertEqual(
             warnings,
-            ["SOFA 模型未配置，仅保留可信的 Whisper 锚点"],
+            ["普通话 SOFA 模型未安装，仅保留可信的 Whisper 锚点"],
         )
         self.assertFalse(used_sofa)
 

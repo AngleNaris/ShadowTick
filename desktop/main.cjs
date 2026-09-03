@@ -51,11 +51,71 @@ const AI_MODEL_PACKAGES = [
     description: '普通话歌声强制对齐（可选精修）',
     required: false,
     languages: ['zh'],
+    alignerLanguage: 'zh',
     entries: [
       ['sofa/model.onnx', 406671916, '025AE5C6C86F2AFCE4F4A2877550BA33E0E2BEF9121F16B993BD323A0B9957CC'],
       ['sofa/config.yaml', 1651, '7DB9458104ED0511713A77962B9D580EEB894FDBA16F00708FF9B639ED37536D'],
     ],
+    prepare: {
+      modelSha256: '025AE5C6C86F2AFCE4F4A2877550BA33E0E2BEF9121F16B993BD323A0B9957CC',
+      configSha256: '7DB9458104ED0511713A77962B9D580EEB894FDBA16F00708FF9B639ED37536D',
+    },
     archive: ['.downloads/pretrained_mandarin_singing.zip', 376818394, '63A8C6191FE6BDF29AC40AF2955EF96816B8391596D94A4340E0F58DCF47F26E', 'https://github.com/qiuqiao/SOFA/releases/download/v1.0.1/pretrained_mandarin_singing.zip'],
+  },
+  {
+    id: 'sofa-en',
+    name: 'SOFA 英语歌声对齐',
+    description: '英语歌声强制对齐（tgm_en_v100）',
+    required: false,
+    languages: ['en'],
+    alignerLanguage: 'en',
+    entries: [
+      ['sofa-en/model.onnx', 406664116, '17E8DF243FEB8230E31D993B05366C724C090CE70C29035B1C6BF1F1AB75CDBC'],
+      ['sofa-en/config.yaml', 1337, 'C72D9F9FCF7A78709DCE32CF7FCAB553858B38016196A5CA00DFF19B8F3D866B'],
+      ['sofa-en/dictionary.txt', 3377772, 'B5AF446C210AC90E521965FF1E47A447A2497520077CFBE87757C6FAAFEACCAA', 'https://github.com/spicytigermeat/SOFA-Models/releases/download/v0.0.5/tgm_sofa_dict.txt'],
+    ],
+    prepare: {
+      modelSha256: '17E8DF243FEB8230E31D993B05366C724C090CE70C29035B1C6BF1F1AB75CDBC',
+      configSha256: 'C72D9F9FCF7A78709DCE32CF7FCAB553858B38016196A5CA00DFF19B8F3D866B',
+    },
+    archive: ['.downloads/tgm_en_v100.ckpt', 406079728, '6ABA5F0BA3461155BF0C20190DF85FAD580DE42409784737573309F6962449FF', 'https://github.com/spicytigermeat/SOFA-Models/releases/download/v1.0.0_en/tgm_en_v100.ckpt'],
+  },
+  {
+    id: 'sofa-ja',
+    name: 'SOFA 日语歌声对齐',
+    description: '日语歌声强制对齐（v0.0.2 Beta）',
+    required: false,
+    languages: ['ja'],
+    alignerLanguage: 'ja',
+    entries: [
+      ['sofa-ja/model.onnx', 406662036, '93571510FB1462166FB523DEEA8C7D7DB3FA67068EF85B7A3F97EC0E13CBC752'],
+      ['sofa-ja/config.yaml', 1272, 'F5B690AB42440847F0C0C0B868329DED822D1FE050086726C8F6AA7F72C5215C'],
+      ['sofa-ja/dictionary.txt', 1199, 'E6943BF1BB2B157A5D2FA9A1FB46FFBAFAA483815BC500BA9826F1D405D26E84'],
+    ],
+    prepare: {
+      modelSha256: '93571510FB1462166FB523DEEA8C7D7DB3FA67068EF85B7A3F97EC0E13CBC752',
+      configSha256: 'F5B690AB42440847F0C0C0B868329DED822D1FE050086726C8F6AA7F72C5215C',
+      dictionaryMember: 'japanese-dictionary.txt',
+      dictionarySha256: 'E6943BF1BB2B157A5D2FA9A1FB46FFBAFAA483815BC500BA9826F1D405D26E84',
+    },
+    archive: ['.downloads/SOFA_model_JPN_Ver0.0.2_Beta.zip', 1128843230, '3FC7E146B676AC82B89AC86A552F0040B81BE07500DF5756F95B3570064BC77D', 'https://github.com/colstone/SOFA_Models/releases/download/JPN-V0.0.2b/SOFA_model_JPN_Ver0.0.2_Beta.zip'],
+  },
+  {
+    id: 'sofa-ko',
+    name: 'SOFA 韩语歌声对齐',
+    description: '韩语歌声音素对齐（v0.0.1 Beta）',
+    required: false,
+    languages: ['ko'],
+    alignerLanguage: 'ko',
+    entries: [
+      ['sofa-ko/model.onnx', 406669316, '7D136A705A44BE76DC20A0002D90808DC78F0C0FF6378306E2526ED53B668431'],
+      ['sofa-ko/config.yaml', 1523, '82B9D9347B6F4C3F45409FABBB68E01CEE6EFF7D20C6DDF7553538866206E1B3'],
+    ],
+    prepare: {
+      modelSha256: '7D136A705A44BE76DC20A0002D90808DC78F0C0FF6378306E2526ED53B668431',
+      configSha256: '82B9D9347B6F4C3F45409FABBB68E01CEE6EFF7D20C6DDF7553538866206E1B3',
+    },
+    archive: ['.downloads/SOFA_model_KOR_Ver0.0.1_Beta.zip', 1122223651, 'E871D25F07AE5914F1A0015B1175AF2FAE66D22387A731D37C769EEF9B71D10B', 'https://github.com/colstone/SOFA_Models/releases/download/KOR-V0.01b/SOFA_model_KOR_Ver0.0.1_Beta.zip'],
   },
 ].map((modelPackage) => ({
   ...modelPackage,
@@ -124,7 +184,6 @@ function createAiModelResources(modelRoot) {
     modelRoot,
     whisperModel: path.join(modelRoot, 'whisper-large-v3-turbo'),
     separatorModelDir: path.join(modelRoot, 'separator'),
-    sofaModel: path.join(modelRoot, 'sofa', 'model.onnx'),
   }
 }
 
@@ -340,15 +399,26 @@ async function downloadModelFileWithRetry(entry, destination, onProgress, onRetr
   throw new Error(`模型下载失败：${path.basename(entry.relativePath)} · ${lastError?.message || lastError}`)
 }
 
-function prepareSofaModel(resources, webContents) {
+function prepareSofaModel(resources, webContents, modelPackage, progressStart, progressSpan) {
   const sidecar = resolveSidecarCommand()
   if (!fs.existsSync(sidecar.command)) {
     throw new Error('本地 AI 运行时尚未安装。请重新安装 ShadowTick。')
   }
-  const archive = path.join(resources.modelRoot, AI_MODEL_PACKAGES.find(({ id }) => id === 'sofa').archive.relativePath)
-  const outputRoot = path.dirname(resources.sofaModel)
+  const archive = path.join(resources.modelRoot, modelPackage.archive.relativePath)
+  const modelEntry = modelPackage.entries.find(({ relativePath }) => relativePath.endsWith('/model.onnx'))
+  const outputRoot = path.dirname(path.join(resources.modelRoot, modelEntry.relativePath))
+  const prepare = modelPackage.prepare
   return new Promise((resolve, reject) => {
-    const child = spawn(sidecar.command, [...sidecar.args, '--prepare-sofa', archive, outputRoot], {
+    const child = spawn(sidecar.command, [
+      ...sidecar.args,
+      '--prepare-sofa',
+      archive,
+      outputRoot,
+      prepare.modelSha256,
+      prepare.configSha256,
+      prepare.dictionaryMember || '',
+      prepare.dictionarySha256 || '',
+    ], {
       cwd: sidecar.cwd || path.dirname(sidecar.command),
       windowsHide: true,
       env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1' },
@@ -362,7 +432,12 @@ function prepareSofaModel(resources, webContents) {
       let message
       try { message = JSON.parse(line) } catch { return }
       if (message.type === 'progress') {
-        sendModelProgress(webContents, 90 + (Number(message.progress) || 0) / 10, message.message, 'sofa')
+        sendModelProgress(
+          webContents,
+          progressStart + ((Number(message.progress) || 0) / 100) * progressSpan,
+          message.message,
+          modelPackage.id,
+        )
       } else if (message.type === 'result') {
         settled = true
         resolve()
@@ -392,7 +467,9 @@ function getAiModelStatus() {
       id: modelPackage.id,
       name: modelPackage.name,
       description: modelPackage.description,
-      size: modelPackage.archive?.size || modelPackage.entries.reduce((sum, entry) => sum + entry.size, 0),
+      size: modelPackage.archive
+        ? modelPackage.archive.size + modelPackage.entries.filter(({ url }) => url).reduce((sum, entry) => sum + entry.size, 0)
+        : modelPackage.entries.reduce((sum, entry) => sum + entry.size, 0),
       ready: inspectModelPackage(resources, modelPackage).invalid.length === 0,
       required: modelPackage.required,
       languages: modelPackage.languages,
@@ -412,8 +489,12 @@ async function downloadAiModelPackages(ids, webContents) {
     for (const modelPackage of selected) {
       const verification = await verifyModelPackage(resources, modelPackage)
       if (!verification.invalid.length) continue
-      if (modelPackage.archive) work.push({ modelPackage, entries: [modelPackage.archive] })
-      else work.push({ modelPackage, entries: verification.invalid })
+      const prepare = Boolean(
+        modelPackage.prepare && verification.invalid.some(({ url }) => !url),
+      )
+      const entries = verification.invalid.filter(({ url }) => url)
+      if (prepare) entries.unshift(modelPackage.archive)
+      work.push({ modelPackage, entries, prepare })
     }
     const totalBytes = work.flatMap(({ entries }) => entries).reduce((sum, entry) => sum + entry.size, 0)
     let completedBytes = 0
@@ -439,11 +520,16 @@ async function downloadAiModelPackages(ids, webContents) {
         completedBytes += entry.size
         reportedBytes = Math.max(reportedBytes, completedBytes)
       }
-      if (modelPackage.id === 'sofa') {
-        sendModelProgress(webContents, 91, '正在将 SOFA checkpoint 转换为 ONNX', 'sofa')
-        await prepareSofaModel(resources, webContents)
-        await fs.promises.rm(path.join(resources.modelRoot, modelPackage.archive.relativePath), { force: true })
-      }
+    }
+    const prepareItems = work.filter(({ prepare }) => prepare)
+    for (const [index, { modelPackage }] of prepareItems.entries()) {
+      const progressStart = 90 + (index / prepareItems.length) * 9
+      const progressSpan = 9 / prepareItems.length
+      sendModelProgress(webContents, progressStart, `正在准备 ${modelPackage.name}`, modelPackage.id)
+      await prepareSofaModel(resources, webContents, modelPackage, progressStart, progressSpan)
+      await fs.promises.rm(path.join(resources.modelRoot, modelPackage.archive.relativePath), { force: true })
+    }
+    for (const { modelPackage } of work) {
       const verification = await verifyModelPackage(resources, modelPackage)
       if (verification.invalid.length) {
         throw new Error(`${modelPackage.name} 校验失败：${path.basename(verification.invalid[0].relativePath)}`)
@@ -495,12 +581,21 @@ async function ensureAiModelResources(webContents, requestId) {
     throw new Error(`缺少 AI 对齐模型：${missing.join('、')}。请在设置 > 模型中下载。`)
   }
   const progressFloor = usedCacheOnly ? 1 : 10
-  const sofaPackage = AI_MODEL_PACKAGES.find(({ id }) => id === 'sofa')
-  const sofaModel = sofaPackage && inspectModelPackage(resources, sofaPackage).invalid.length === 0
-    ? resources.sofaModel
-    : ''
+  const sofaModels = Object.fromEntries(
+    AI_MODEL_PACKAGES
+      .filter(({ alignerLanguage }) => alignerLanguage)
+      .filter((modelPackage) => inspectModelPackage(resources, modelPackage).invalid.length === 0)
+      .map((modelPackage) => {
+        const model = modelPackage.entries.find(({ relativePath }) => relativePath.endsWith('/model.onnx'))
+        const dictionary = modelPackage.entries.find(({ relativePath }) => relativePath.endsWith('/dictionary.txt'))
+        return [modelPackage.alignerLanguage, {
+          model: path.join(resources.modelRoot, model.relativePath),
+          dictionary: dictionary ? path.join(resources.modelRoot, dictionary.relativePath) : '',
+        }]
+      }),
+  )
   sendAiProgress(webContents, requestId, progressFloor, '用户模型校验完成 · 正在启动离线 AI 引擎')
-  return { resources, progressFloor, sofaModel }
+  return { resources, progressFloor, sofaModels }
 }
 
 function stopSidecar(child) {
@@ -550,8 +645,17 @@ async function runAiSidecar(request, webContents) {
   const {
     resources: aiModels,
     progressFloor,
-    sofaModel,
+    sofaModels,
   } = await ensureAiModelResources(webContents, request.requestId)
+
+  const sofaEnvironment = {}
+  for (const language of ['zh', 'en', 'ja', 'ko']) {
+    const suffix = language.toUpperCase()
+    sofaEnvironment[`SHADOWTICK_SOFA_${suffix}_ONNX`] =
+      process.env[`SHADOWTICK_SOFA_${suffix}_ONNX`] || sofaModels[language]?.model || ''
+    sofaEnvironment[`SHADOWTICK_SOFA_${suffix}_DICTIONARY`] =
+      process.env[`SHADOWTICK_SOFA_${suffix}_DICTIONARY`] || sofaModels[language]?.dictionary || ''
+  }
 
   return new Promise((resolve, reject) => {
     appendAiLog('request-start', {
@@ -577,7 +681,8 @@ async function runAiSidecar(request, webContents) {
         SHADOWTICK_WHISPER_MODEL: aiModels.whisperModel,
         SHADOWTICK_WHISPER_CPU_MODEL: aiModels.whisperModel,
         SHADOWTICK_SEPARATOR_MODEL_DIR: aiModels.separatorModelDir,
-        SHADOWTICK_SOFA_ONNX: process.env.SHADOWTICK_SOFA_ONNX || sofaModel,
+        SHADOWTICK_SOFA_ONNX: process.env.SHADOWTICK_SOFA_ONNX || sofaEnvironment.SHADOWTICK_SOFA_ZH_ONNX,
+        ...sofaEnvironment,
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     })

@@ -649,8 +649,19 @@ def align_request(request: dict, emit: Emitter) -> dict:
             round(max(word.end for word in words) * 1000) + 5_000,
         )
 
-        if language == "zh":
-            _progress(emit, request_id, 88, "正在锚点区间内执行普通话歌声强制对齐…")
+        if language in {"zh", "en", "ja", "ko"}:
+            language_label = {
+                "zh": "普通话",
+                "en": "英语",
+                "ja": "日语",
+                "ko": "韩语",
+            }[language]
+            _progress(
+                emit,
+                request_id,
+                88,
+                f"正在锚点区间内执行{language_label}歌声强制对齐…",
+            )
             try:
                 refined, sofa_warnings, used_sofa = refine_with_sofa(
                     vocal_path,
@@ -661,6 +672,7 @@ def align_request(request: dict, emit: Emitter) -> dict:
                     ffmpeg,
                     activity_start_ms,
                     activity_end_ms,
+                    language=language,
                 )
             except Exception as error:
                 raise RuntimeError(f"强制对齐阶段失败：{error}") from error
@@ -692,7 +704,7 @@ def align_request(request: dict, emit: Emitter) -> dict:
             f"faster-whisper-{whisper_backend}-{language or 'auto'}-character-anchors",
         ]
         if used_sofa:
-            backend_parts.append("sofa")
+            backend_parts.append(f"sofa-{language}")
         return {
             "aligned": refined,
             "backend": "+".join(backend_parts),

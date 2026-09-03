@@ -48,6 +48,7 @@ foreach ($library in $requiredCudaLibraries) {
     --collect-all ctranslate2 `
     --collect-all faster_whisper `
     --collect-all lightning `
+    --collect-all pykakasi `
     --hidden-import export_onnx `
     --collect-all socksio `
     --collect-all torch_directml `

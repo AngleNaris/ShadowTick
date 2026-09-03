@@ -4,19 +4,44 @@ import contextlib
 import csv
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from pypinyin import Style, lazy_pinyin
+from pykakasi import kakasi
 import textgrid
+import yaml
 
 
 MIN_SOFA_CONFIDENCE = 0.35
 MAX_RANGE_DURATION_MS = 120_000
 MAX_RANGE_LINES = 24
 MAX_LINE_DURATION_MS = 18_000
+SOFA_LANGUAGE_LABELS = {
+    "zh": "普通话",
+    "en": "英语",
+    "ja": "日语",
+    "ko": "韩语",
+}
+_JAPANESE_CONVERTER = kakasi()
+_KOREAN_INITIALS = (
+    "g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s",
+    "ss", "", "j", "jj", "ch", "k", "t", "p", "h",
+)
+_KOREAN_VOWELS = (
+    ("a",), ("e",), ("y", "a"), ("y", "e"), ("eo",), ("e",),
+    ("y", "eo"), ("y", "e"), ("o",), ("w", "a"), ("w", "e"),
+    ("w", "e"), ("y", "o"), ("u",), ("w", "eo"), ("w", "e"),
+    ("w", "i"), ("y", "u"), ("eu",), ("eu", "i"), ("i",),
+)
+_KOREAN_FINALS = (
+    "", "K", "K", "K", "N", "N", "N", "T", "L", "K", "M", "P",
+    "L", "L", "P", "L", "M", "P", "P", "T", "T", "NG", "T", "T",
+    "K", "T", "P", "T",
+)
 
 
 @dataclass(frozen=True)
@@ -34,11 +59,97 @@ def _to_pinyin_tokens(text: str, dictionary_words: set[str]) -> tuple[str, ...]:
         style=Style.NORMAL,
         errors=lambda value: [value.lower()],
     )
-    return tuple(
-        syllable.strip()
+    tokens = tuple(
+        token
         for syllable in syllables
-        if syllable.strip() in dictionary_words
+        if re.fullmatch(r"[a-z]+", token := syllable.strip().lower())
     )
+    return tokens if all(token in dictionary_words for token in tokens) else ()
+
+
+def _to_english_tokens(text: str, dictionary_words: set[str]) -> tuple[str, ...]:
+    tokens = tuple(
+        word.replace("’", "'").lower()
+        for word in re.findall(r"[A-Za-z]+(?:['’][A-Za-z]+)*", text)
+    )
+    return tokens if all(token in dictionary_words for token in tokens) else ()
+
+
+def _to_japanese_tokens(text: str, dictionary_words: set[str]) -> tuple[str, ...]:
+    romanized = " ".join(
+        str(item.get("hepburn", ""))
+        for item in _JAPANESE_CONVERTER.convert(text)
+    ).lower()
+    syllables = sorted(
+        (word for word in dictionary_words if word.isascii() and word.islower()),
+        key=len,
+        reverse=True,
+    )
+    tokens: list[str] = []
+    for part in re.findall(r"[a-z]+", romanized):
+        paths: list[tuple[str, ...] | None] = [None] * (len(part) + 1)
+        paths[-1] = ()
+        for index in range(len(part) - 1, -1, -1):
+            if (
+                index + 1 < len(part)
+                and part[index] == part[index + 1]
+                and part[index] not in "aeioun"
+                and "cl" in dictionary_words
+                and paths[index + 1] is not None
+            ):
+                paths[index] = ("cl", *paths[index + 1])
+            if paths[index] is None and part[index] == "n" and "N" in dictionary_words:
+                if paths[index + 1] is not None:
+                    paths[index] = ("N", *paths[index + 1])
+            if paths[index] is None:
+                match = next(
+                    (
+                        word
+                        for word in syllables
+                        if part.startswith(word, index)
+                        and paths[index + len(word)] is not None
+                    ),
+                    None,
+                )
+                if match:
+                    paths[index] = (match, *paths[index + len(match)])
+        if paths[0] is None:
+            return ()
+        tokens.extend(paths[0])
+    return tuple(tokens)
+
+
+def _to_korean_tokens(text: str, vocabulary: set[str]) -> tuple[str, ...]:
+    tokens: list[str] = []
+    for character in text:
+        codepoint = ord(character)
+        if not 0xAC00 <= codepoint <= 0xD7A3:
+            continue
+        syllable = codepoint - 0xAC00
+        initial = _KOREAN_INITIALS[syllable // 588]
+        vowel = _KOREAN_VOWELS[(syllable % 588) // 28]
+        final = _KOREAN_FINALS[syllable % 28]
+        required = tuple(token for token in (initial, *vowel, final) if token)
+        if not all(token in vocabulary for token in required):
+            return ()
+        tokens.extend(required)
+    # ponytail: orthographic decomposition skips liaison; replace with a Korean G2P
+    # only when a redistributable Windows-safe implementation is available.
+    return tuple(tokens)
+
+
+def _to_sofa_tokens(
+    text: str,
+    vocabulary: set[str],
+    language: str,
+) -> tuple[str, ...]:
+    if language == "en":
+        return _to_english_tokens(text, vocabulary)
+    if language == "ja":
+        return _to_japanese_tokens(text, vocabulary)
+    if language == "ko":
+        return _to_korean_tokens(text, vocabulary)
+    return _to_pinyin_tokens(text, vocabulary)
 
 
 def _extract_segment(
@@ -81,7 +192,8 @@ def _run_sofa_inference(
     sofa_root: Path,
     sofa_onnx: Path,
     segment_root: Path,
-    dictionary: Path,
+    dictionary: Path | None,
+    g2p: str,
 ) -> None:
     module_path = sofa_root / "onnx_infer.py"
     if not module_path.is_file():
@@ -104,12 +216,12 @@ def _run_sofa_inference(
         callback(
             onnx=str(sofa_onnx),
             folder=str(segment_root),
-            g2p="Dictionary",
+            g2p=g2p,
             ap_detector="LoudnessSpectralcentroidAPDetector",
             in_format="lab",
             out_formats="textgrid",
             save_confidence=True,
-            dictionary=str(dictionary),
+            dictionary=str(dictionary or ""),
         )
 
 
@@ -123,6 +235,16 @@ def _load_dictionary_words(dictionary: Path) -> set[str]:
     return words
 
 
+def _load_sofa_vocabulary(config: Path) -> set[str]:
+    with config.open(encoding="utf-8") as handle:
+        data = yaml.safe_load(handle)
+    return {
+        str(token)
+        for token in data.get("vocab", {})
+        if isinstance(token, str) and not token.startswith("<")
+    }
+
+
 def _build_alignment_ranges(
     lines: list[dict],
     anchors: list[dict],
@@ -130,6 +252,7 @@ def _build_alignment_ranges(
     dictionary_words: set[str],
     activity_start_ms: int = 0,
     activity_end_ms: int | None = None,
+    language: str = "zh",
 ) -> tuple[list[_AlignmentRange], int]:
     ordered = sorted(anchors, key=lambda item: int(item["lineIndex"]))
     if not ordered:
@@ -207,9 +330,10 @@ def _build_alignment_ranges(
                 continue
 
             tokens_by_line = tuple(
-                _to_pinyin_tokens(
+                _to_sofa_tokens(
                     str(lines[index].get("text", "")),
                     dictionary_words,
+                    language,
                 )
                 for index in line_indexes
             )
@@ -310,6 +434,7 @@ def refine_with_sofa(
     ffmpeg: str,
     activity_start_ms: int = 0,
     activity_end_ms: int | None = None,
+    language: str = "zh",
 ) -> tuple[list[dict], list[str], bool]:
     anchor_results = {
         str(anchor["id"]): {
@@ -326,7 +451,12 @@ def refine_with_sofa(
     sofa_root = Path(
         os.environ.get("SHADOWTICK_SOFA_ROOT", str(_default_sofa_root()))
     )
-    sofa_onnx_value = os.environ.get("SHADOWTICK_SOFA_ONNX", "")
+    language = language if language in SOFA_LANGUAGE_LABELS else "zh"
+    language_label = SOFA_LANGUAGE_LABELS[language]
+    language_key = language.upper()
+    sofa_onnx_value = os.environ.get(f"SHADOWTICK_SOFA_{language_key}_ONNX", "")
+    if language == "zh" and not sofa_onnx_value:
+        sofa_onnx_value = os.environ.get("SHADOWTICK_SOFA_ONNX", "")
     sofa_onnx = Path(sofa_onnx_value) if sofa_onnx_value else None
     if (
         not sofa_root.is_dir()
@@ -335,31 +465,40 @@ def refine_with_sofa(
     ):
         return (
             list(anchor_results.values()),
-            ["SOFA 模型未配置，仅保留可信的 Whisper 锚点"],
+            [f"{language_label} SOFA 模型未安装，仅保留可信的 Whisper 锚点"],
             False,
         )
     sofa_config = sofa_onnx.with_name("config.yaml")
     if not sofa_config.is_file():
         return (
             list(anchor_results.values()),
-            ["SOFA 模型未配置，仅保留可信的 Whisper 锚点"],
+            [f"{language_label} SOFA 模型未安装，仅保留可信的 Whisper 锚点"],
             False,
         )
 
-    dictionary = Path(
-        os.environ.get(
-            "SHADOWTICK_SOFA_DICTIONARY",
-            str(sofa_root / "dictionary" / "opencpop-extension.txt"),
+    dictionary: Path | None = None
+    g2p = "None" if language == "ko" else "Dictionary"
+    if language == "ko":
+        dictionary_words = _load_sofa_vocabulary(sofa_onnx.with_name("config.yaml"))
+    else:
+        dictionary_value = os.environ.get(
+            f"SHADOWTICK_SOFA_{language_key}_DICTIONARY",
+            "",
         )
-    )
-    if not dictionary.is_file():
-        return (
-            list(anchor_results.values()),
-            ["SOFA 词典未配置，仅保留可信的 Whisper 锚点"],
-            False,
+        if language == "zh" and not dictionary_value:
+            dictionary_value = os.environ.get("SHADOWTICK_SOFA_DICTIONARY", "")
+        dictionary = Path(dictionary_value) if dictionary_value else (
+            sofa_root / "dictionary" / "opencpop-extension.txt"
+            if language == "zh"
+            else sofa_onnx.with_name("dictionary.txt")
         )
-
-    dictionary_words = _load_dictionary_words(dictionary)
+        if not dictionary.is_file():
+            return (
+                list(anchor_results.values()),
+                [f"{language_label} SOFA 词典未安装，仅保留可信的 Whisper 锚点"],
+                False,
+            )
+        dictionary_words = _load_dictionary_words(dictionary)
     ranges, skipped_lines = _build_alignment_ranges(
         lines,
         anchors,
@@ -367,6 +506,7 @@ def refine_with_sofa(
         dictionary_words,
         activity_start_ms,
         activity_end_ms,
+        language,
     )
     if not ranges:
         return (
@@ -396,6 +536,7 @@ def refine_with_sofa(
         sofa_onnx,
         segment_dir.parent,
         dictionary,
+        g2p,
     )
 
     confidence_by_name: dict[str, float] = {}

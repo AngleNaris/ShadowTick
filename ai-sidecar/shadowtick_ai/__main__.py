@@ -64,9 +64,17 @@ def main() -> None:
 
         try:
             index = sys.argv.index("--prepare-sofa")
-            archive_path = Path(sys.argv[index + 1])
-            output_root = Path(sys.argv[index + 2])
-            prepare_sofa(archive_path, output_root, emit_json)
+            arguments = sys.argv[index + 1:index + 7]
+            if len(arguments) < 2:
+                raise ValueError("--prepare-sofa 需要 checkpoint 路径和输出目录")
+            source_path = Path(arguments[0])
+            output_root = Path(arguments[1])
+            prepare_sofa(
+                source_path,
+                output_root,
+                emit_json,
+                *arguments[2:],
+            )
         except Exception as error:
             traceback.print_exc(file=sys.stderr)
             emit_json({"type": "error", "message": str(error) or "SOFA 模型转换失败"})
