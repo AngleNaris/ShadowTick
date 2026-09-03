@@ -14,6 +14,7 @@ import {
   type DesktopAppInfo,
   type DesktopModelProgress,
   type DesktopModelStatus,
+  type DesktopUpdateStatus,
 } from '../lib/desktopAi'
 import {
   DEFAULT_ACCENT,
@@ -42,11 +43,8 @@ const SETTINGS_TABS = [
 ] as const
 const MODEL_PREVIEW = [
   { id: 'separator' as const, name: 'Kim Vocal 2', description: '人声分离', size: 66807219, ready: false, required: true },
-  { id: 'whisper-zh' as const, name: 'Whisper 中文字符识别', description: '与其他语言共享多语种核心', size: 1621665983, ready: false, required: true, languages: ['zh'] as const },
-  { id: 'whisper-en' as const, name: 'Whisper English 字符识别', description: '与其他语言共享多语种核心', size: 1621665983, ready: false, required: false, languages: ['en'] as const },
-  { id: 'whisper-ja' as const, name: 'Whisper 日本語字符识别', description: '与其他语言共享多语种核心', size: 1621665983, ready: false, required: false, languages: ['ja'] as const },
-  { id: 'whisper-ko' as const, name: 'Whisper 한국어字符识别', description: '与其他语言共享多语种核心', size: 1621665983, ready: false, required: false, languages: ['ko'] as const },
-  { id: 'sofa' as const, name: 'SOFA Mandarin', description: '普通话歌声强制对齐（可选精修）', size: 376818394, ready: false, required: false, languages: ['zh'] as const },
+  { id: 'whisper' as const, name: 'Whisper 多语种字符识别', description: '中 / 英 / 日 / 韩共享识别核心', size: 1621665983, ready: false, required: true, languages: ['zh', 'en', 'ja', 'ko'] as const },
+  { id: 'sofa' as const, name: 'SOFA 普通话歌声对齐', description: '普通话歌声强制对齐（可选精修）', size: 376818394, ready: false, required: false, languages: ['zh'] as const },
 ]
 const LANGUAGE_LABELS = {
   zh: '中文',
@@ -77,6 +75,9 @@ export function SettingsDialog({
   const [modelProgress, setModelProgress] = useState<DesktopModelProgress | null>(null)
   const [modelError, setModelError] = useState('')
   const [downloading, setDownloading] = useState(false)
+  const [updateStatus, setUpdateStatus] = useState<DesktopUpdateStatus | null>(null)
+  const [updateError, setUpdateError] = useState('')
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [themeMode, setThemeModeState] = useState<ThemeMode>(readThemeMode)
   const [accent, setAccentState] = useState(readAccentColor)
   const [accentInput, setAccentInput] = useState(readAccentColor)
@@ -174,6 +175,32 @@ export function SettingsDialog({
     }
   }
 
+  const checkForUpdates = async () => {
+    const bridge = window.shadowtickDesktop
+    if (!bridge) return
+    setCheckingUpdate(true)
+    setUpdateError('')
+    try {
+      setUpdateStatus(await bridge.checkForUpdates())
+    } catch (error) {
+      setUpdateError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
+
+  const updateDescription = checkingUpdate
+    ? '正在连接 GitHub'
+    : updateError
+      ? updateError
+      : updateStatus?.status === 'available'
+        ? `发现 v${updateStatus.latestVersion}`
+        : updateStatus?.status === 'up-to-date'
+          ? '当前已是最新版本'
+          : updateStatus?.status === 'no-release'
+            ? 'GitHub 暂无可用 Release'
+            : '从 GitHub Releases 检查新版本'
+
   return (
     <dialog
       id="app-settings-dialog"
@@ -224,7 +251,7 @@ export function SettingsDialog({
               <div className="settings-section-heading">
                 <div>
                   <h3>本地模型</h3>
-                  <p>模型下载到当前用户环境；四种语言共享一份 Whisper 核心。</p>
+                  <p>Whisper 只下载一次；可选项仅列出已接入的歌声对齐模型。</p>
                 </div>
                 <span className="settings-count">
                   {modelPackages.filter((item) => item.ready).length} / {modelPackages.length}
@@ -377,8 +404,21 @@ export function SettingsDialog({
                   <span>{appInfo ? `v${appInfo.version}` : '开发预览'}</span>
                 </div>
                 <div className="setting-row">
-                  <div><strong>GitHub 更新</strong><small>更新检查尚未接入</small></div>
-                  <Button variant="outline" disabled>暂不可用</Button>
+                  <div><strong>GitHub 更新</strong><small aria-live="polite">{updateDescription}</small></div>
+                  <Button
+                    variant="outline"
+                    disabled={checkingUpdate || !window.shadowtickDesktop}
+                    onClick={() => {
+                      if (updateStatus?.status === 'available') void window.shadowtickDesktop?.openReleases()
+                      else void checkForUpdates()
+                    }}
+                  >
+                    {checkingUpdate
+                      ? '检查中'
+                      : updateStatus?.status === 'available'
+                        ? '查看更新'
+                        : '检查更新'}
+                  </Button>
                 </div>
               </div>
             </div>

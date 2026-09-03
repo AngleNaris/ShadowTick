@@ -10,6 +10,12 @@ contextBridge.exposeInMainWorld('shadowtickDesktop', {
   getAppInfo() {
     return ipcRenderer.invoke('app:get-info')
   },
+  checkForUpdates() {
+    return ipcRenderer.invoke('app:check-for-updates')
+  },
+  openReleases() {
+    return ipcRenderer.invoke('app:open-releases')
+  },
   getModelStatus() {
     return ipcRenderer.invoke('ai:get-model-status')
   },

@@ -35,8 +35,15 @@ export interface DesktopAppInfo {
   version: string
 }
 
+export interface DesktopUpdateStatus {
+  status: 'available' | 'up-to-date' | 'no-release'
+  currentVersion: string
+  latestVersion?: string
+  releaseUrl: string
+}
+
 export interface DesktopModelPackage {
-  id: 'separator' | 'whisper-zh' | 'whisper-en' | 'whisper-ja' | 'whisper-ko' | 'sofa'
+  id: 'separator' | 'whisper' | 'sofa'
   name: string
   description: string
   size: number
@@ -61,6 +68,8 @@ interface ShadowtickDesktopBridge {
   getPathForFile: (file: File) => string
   selectMediaFile: () => Promise<string>
   getAppInfo: () => Promise<DesktopAppInfo>
+  checkForUpdates: () => Promise<DesktopUpdateStatus>
+  openReleases: () => Promise<void>
   getModelStatus: () => Promise<DesktopModelStatus>
   downloadModels: (ids: string[]) => Promise<DesktopModelStatus>
   alignLyrics: (request: DesktopAiRequest) => Promise<DesktopAiResult>

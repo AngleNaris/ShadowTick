@@ -5,7 +5,7 @@
 <p align="center">把歌词和媒体放进来，从第一句一路校准到可交付字幕。</p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.1.10-20c2db?style=for-the-badge&labelColor=111315">
+  <img alt="Version" src="https://img.shields.io/badge/version-1.0.0-20c2db?style=for-the-badge&labelColor=111315">
   <img alt="Windows" src="https://img.shields.io/badge/Windows-10_·_11-a1ffff?style=for-the-badge&labelColor=111315">
   <img alt="Electron" src="https://img.shields.io/badge/Electron-React-a1ffff?style=for-the-badge&labelColor=111315">
   <img alt="Local AI" src="https://img.shields.io/badge/AI-local_first-20c2db?style=for-the-badge&labelColor=111315">
@@ -68,7 +68,7 @@ FFmpeg 解码
 → 可撤销的 AI 草稿
 ```
 
-正式安装包不内置模型。你可以在“设置 → 模型”中下载人声分离、Whisper 多语种识别和可选的 SOFA 普通话精修模型。中文、英语、日语和韩语共享同一份 Whisper 模型文件，不会按语言重复占用磁盘。
+正式安装包不内置模型。你可以在“设置 → 模型”中下载人声分离、Whisper 多语种识别和可选的 SOFA 普通话精修模型。中文、英语、日语和韩语共享同一份 Whisper 模型文件，不会按语言重复显示或占用磁盘；可选下载项只列出已经接入运行时的歌声强制对齐模型。
 
 人声分离支持 DirectML，并在不可用时回退 CPU。faster-whisper 在 NVIDIA CUDA 可用时使用 GPU，否则使用 CPU `int8`。SOFA 只参与中文歌词精修；其他语言直接保留可信的字符锚点。
 
@@ -99,9 +99,11 @@ FFmpeg 解码
 
 | 文件 | 适合谁 |
 | --- | --- |
-| `ShadowTick-Setup-0.1.10.exe` | 常规 Windows 安装程序，包含应用和本地 AI 运行时，不包含模型 |
+| `ShadowTick-Setup-1.0.0.exe` | 常规 Windows 安装程序，包含应用和本地 AI 运行时，不包含模型 |
 
 安装完成后，在“设置 → 模型”中选择需要的模型。模型下载到当前用户的应用数据目录，后续对齐保持离线运行。
+
+你可以在“设置 → 关于”中检查 GitHub Releases。仓库尚未发布 Release 时，应用会明确显示暂无可用版本，而不是把它当成网络错误。
 
 安装包目前没有代码签名。请只使用本项目构建或发布的安装包，并在分发前记录 SHA-256 校验值。
 

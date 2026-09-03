@@ -1,9 +1,14 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, net, screen } = require('electron')
+const { app, BrowserWindow, dialog, ipcMain, Menu, net, screen, shell } = require('electron')
 const { spawn, spawnSync } = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 const readline = require('node:readline')
+const {
+  LATEST_RELEASE_API,
+  RELEASES_URL,
+  readLatestReleaseResponse,
+} = require('./update.cjs')
 
 const projectRoot = path.resolve(__dirname, '..')
 const activeSidecars = new Set()
@@ -42,7 +47,7 @@ const AI_MODEL_PACKAGES = [
   },
   {
     id: 'sofa',
-    name: 'SOFA Mandarin',
+    name: 'SOFA 普通话歌声对齐',
     description: '普通话歌声强制对齐（可选精修）',
     required: false,
     languages: ['zh'],
@@ -59,15 +64,7 @@ const AI_MODEL_PACKAGES = [
     ? (([relativePath, size, sha256, url]) => ({ relativePath, size, sha256, url }))(modelPackage.archive)
     : undefined,
 }))
-const AI_MODEL_OPTIONS = [
-  { id: 'separator', packageId: 'separator', name: 'Kim Vocal 2', description: '人声分离', required: true },
-  { id: 'whisper-zh', packageId: 'whisper', name: 'Whisper 中文字符识别', description: '与其他语言共享多语种核心', required: true, languages: ['zh'] },
-  { id: 'whisper-en', packageId: 'whisper', name: 'Whisper English 字符识别', description: '与其他语言共享多语种核心', required: false, languages: ['en'] },
-  { id: 'whisper-ja', packageId: 'whisper', name: 'Whisper 日本語字符识别', description: '与其他语言共享多语种核心', required: false, languages: ['ja'] },
-  { id: 'whisper-ko', packageId: 'whisper', name: 'Whisper 한국어字符识别', description: '与其他语言共享多语种核心', required: false, languages: ['ko'] },
-  { id: 'sofa', packageId: 'sofa', name: 'SOFA Mandarin', description: '普通话歌声强制对齐（可选精修）', required: false, languages: ['zh'] },
-]
-const AI_MODEL_OPTION_IDS = new Set(AI_MODEL_OPTIONS.map(({ id }) => id))
+const AI_MODEL_PACKAGE_IDS = new Set(AI_MODEL_PACKAGES.map(({ id }) => id))
 const verifiedModelPackages = new Map()
 let activeModelDownload = null
 
@@ -391,31 +388,25 @@ function getAiModelStatus() {
   return {
     modelRoot: resources.modelRoot,
     downloading: Boolean(activeModelDownload),
-    packages: AI_MODEL_OPTIONS.map((option) => {
-      const modelPackage = AI_MODEL_PACKAGES.find(({ id }) => id === option.packageId)
-      return {
-        id: option.id,
-        name: option.name,
-        description: option.description,
-        size: modelPackage.archive?.size || modelPackage.entries.reduce((sum, entry) => sum + entry.size, 0),
-        ready: inspectModelPackage(resources, modelPackage).invalid.length === 0,
-        required: option.required,
-        languages: option.languages,
-      }
-    }),
+    packages: AI_MODEL_PACKAGES.map((modelPackage) => ({
+      id: modelPackage.id,
+      name: modelPackage.name,
+      description: modelPackage.description,
+      size: modelPackage.archive?.size || modelPackage.entries.reduce((sum, entry) => sum + entry.size, 0),
+      ready: inspectModelPackage(resources, modelPackage).invalid.length === 0,
+      required: modelPackage.required,
+      languages: modelPackage.languages,
+    })),
   }
 }
 
 async function downloadAiModelPackages(ids, webContents) {
-  if (!Array.isArray(ids) || !ids.length || ids.some((id) => !AI_MODEL_OPTION_IDS.has(id))) {
+  if (!Array.isArray(ids) || !ids.length || ids.some((id) => !AI_MODEL_PACKAGE_IDS.has(id))) {
     throw new Error('请选择要下载的模型')
   }
   if (activeModelDownload) throw new Error('已有模型正在下载')
   const resources = resolveAiModelResources()
-  const packageIds = new Set(
-    ids.map((id) => AI_MODEL_OPTIONS.find((item) => item.id === id).packageId),
-  )
-  const selected = [...packageIds].map((id) => AI_MODEL_PACKAGES.find((item) => item.id === id))
+  const selected = [...new Set(ids)].map((id) => AI_MODEL_PACKAGES.find((item) => item.id === id))
   activeModelDownload = (async () => {
     const work = []
     for (const modelPackage of selected) {
@@ -463,6 +454,27 @@ async function downloadAiModelPackages(ids, webContents) {
     return getAiModelStatus()
   })().finally(() => { activeModelDownload = null })
   return await activeModelDownload
+}
+
+async function checkForGithubUpdate() {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 10_000)
+  try {
+    const response = await net.fetch(LATEST_RELEASE_API, {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+      redirect: 'follow',
+      signal: controller.signal,
+    })
+    return await readLatestReleaseResponse(response, app.getVersion())
+  } catch (error) {
+    if (error?.name === 'AbortError') throw new Error('GitHub 更新检查超时')
+    throw error
+  } finally {
+    clearTimeout(timeout)
+  }
 }
 
 async function ensureAiModelResources(webContents, requestId) {
@@ -761,12 +773,13 @@ async function runAiSidecar(request, webContents) {
 }
 
 function createWindow() {
-  const workAreaHeight = screen.getPrimaryDisplay().workAreaSize.height
+  const { width: workAreaWidth, height: workAreaHeight } = screen.getPrimaryDisplay().workAreaSize
+  const windowWidth = Math.min(1280, workAreaWidth)
   const windowHeight = Math.min(MAX_WINDOW_HEIGHT, workAreaHeight)
   const window = new BrowserWindow({
-    width: 1380,
+    width: windowWidth,
     height: windowHeight,
-    minWidth: 900,
+    minWidth: Math.min(900, windowWidth),
     minHeight: Math.min(680, windowHeight),
     maxHeight: windowHeight,
     backgroundColor: '#111315',
@@ -796,6 +809,8 @@ app.whenReady().then(() => {
     name: 'ShadowTick',
     version: app.getVersion(),
   }))
+  ipcMain.handle('app:check-for-updates', () => checkForGithubUpdate())
+  ipcMain.handle('app:open-releases', () => shell.openExternal(RELEASES_URL))
   ipcMain.handle('ai:get-model-status', () => getAiModelStatus())
   ipcMain.handle('ai:download-models', async (event, ids) => (
     await downloadAiModelPackages(ids, event.sender)

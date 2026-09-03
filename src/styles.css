@@ -3318,8 +3318,13 @@ html[data-step-direction="backward"]::view-transition-new(wizard-page) {
     height: 100vh;
   }
 
+  .wizard-shell.step-4 .wizard-main {
+    overflow: hidden;
+  }
+
   .export-step {
     height: 100%;
+    padding-bottom: 34px;
   }
 
   .export-step .export-workspace {

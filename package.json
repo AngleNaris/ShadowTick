@@ -1,6 +1,6 @@
 {
   "name": "shadowtick",
-  "version": "0.1.10",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "main": "desktop/main.cjs",
@@ -9,6 +9,7 @@
     "build": "tsc -b && vite build",
     "test:media-analysis": "node --experimental-strip-types scripts/check-media-analysis.mjs",
     "test:timing-conflicts": "node --experimental-strip-types scripts/check-timing-conflicts.mjs",
+    "test:desktop-update": "node scripts/check-desktop-update.cjs",
     "preview": "vite preview",
     "desktop:open": "node scripts/open-desktop.cjs",
     "desktop:start": "npm run build && electron .",
