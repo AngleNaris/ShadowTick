@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/AngleNaris/ShadowTick/releases/tag/v1.0.0"><strong>下载 v1.0.0</strong></a>
+  <a href="https://github.com/AngleNaris/ShadowTick/releases/tag/v1.0.1"><strong>下载 v1.0.1</strong></a>
   &nbsp;·&nbsp;
   <a href="#四步工作流">工作流</a>
   &nbsp;·&nbsp;
@@ -101,7 +101,7 @@ FFmpeg 解码
 
 | 文件 | 适合谁 |
 | --- | --- |
-| [`ShadowTick-Setup-1.0.0.exe`](https://github.com/AngleNaris/ShadowTick/releases/download/v1.0.0/ShadowTick-Setup-1.0.0.exe) | 常规 Windows 安装程序，包含应用和本地 AI 运行时，不包含模型 |
+| [`ShadowTick-Setup-1.0.1.exe`](https://github.com/AngleNaris/ShadowTick/releases/download/v1.0.1/ShadowTick-Setup-1.0.1.exe) | 常规 Windows 安装程序，包含应用和本地 AI 运行时，不包含模型 |
 
 安装完成后，在“设置 → 模型”中选择需要的模型。模型下载到当前用户的应用数据目录，后续对齐保持离线运行。
 
@@ -110,7 +110,7 @@ FFmpeg 解码
 安装包目前没有代码签名。请只从官方 Release 下载，并核对 SHA-256：
 
 ```text
-eaa53a722c8e3cfbccd869b7b0eb66216e37a6117b3f9615251615ab51701ba4
+f06f6b6852fb5749515528166666181239d5ce214f60790543921dad66f3a0f0
 ```
 
 ## 自己构建

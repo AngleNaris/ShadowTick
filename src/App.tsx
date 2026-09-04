@@ -37,7 +37,6 @@ import {
     type KeyboardEvent as ReactKeyboardEvent,
     type MouseEvent as ReactMouseEvent,
     type PointerEvent as ReactPointerEvent,
-    type WheelEvent as ReactWheelEvent,
 } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import { Button, IconButton } from './components/Ui'
@@ -379,17 +378,19 @@ function WaveformCanvas({
       )
       const sourceChannels = channels.length ? channels : [[]]
       const peakCount = Math.max(0, ...sourceChannels.map((channel) => channel.length))
-      const mixedChannel = Array.from({ length: peakCount }, (_, index): WaveformPeak => {
-        let minimum = 1
-        let maximum = -1
-        sourceChannels.forEach((channel) => {
-          const peak = channel[index]
-          if (!peak) return
-          minimum = Math.min(minimum, peak[0])
-          maximum = Math.max(maximum, peak[1])
-        })
-        return maximum >= minimum ? [minimum, maximum] : [0, 0]
-      })
+      const mixedChannel = sourceChannels.length === 1
+        ? sourceChannels[0]
+        : Array.from({ length: peakCount }, (_, index): WaveformPeak => {
+            let minimum = 1
+            let maximum = -1
+            sourceChannels.forEach((channel) => {
+              const peak = channel[index]
+              if (!peak) return
+              minimum = Math.min(minimum, peak[0])
+              maximum = Math.max(maximum, peak[1])
+            })
+            return maximum >= minimum ? [minimum, maximum] : [0, 0]
+          })
       const renderedChannels = [mixedChannel]
       const laneHeight = height / renderedChannels.length
       renderedChannels.forEach((values, channelIndex) => {
@@ -876,6 +877,13 @@ function App() {
   const historyFutureRef = useRef<EditSnapshot[]>([])
   const historyTimerRef = useRef<number | null>(null)
   const historyRestoringRef = useRef(false)
+  const visibleRangeRef = useRef({ start: 0, end: 1 })
+  const timelineWheelFrameRef = useRef<number | null>(null)
+  const pendingTimelineWheelRef = useRef<
+    | { mode: 'pan'; deltaRatio: number }
+    | { mode: 'zoom'; factor: number; anchorRatio: number }
+    | null
+  >(null)
   const initialEditSnapshotRef = useRef(
     createEditSnapshot(INITIAL_LINES, new Set(), new Set()),
   )
@@ -1746,22 +1754,24 @@ function App() {
   const setVisibleRange = useCallback((start: number, end: number) => {
     const width = clamp(end - start, MIN_TIMELINE_RANGE, 1)
     const nextStart = clamp(start, 0, 1 - width)
+    visibleRangeRef.current = { start: nextStart, end: nextStart + width }
     setViewStartRatio(nextStart)
     setViewEndRatio(nextStart + width)
   }, [])
 
   const zoomTimelineAt = useCallback((factor: number, anchorRatio = 0.5) => {
-    const currentWidth = viewEndRatio - viewStartRatio
+    const { start, end } = visibleRangeRef.current
+    const currentWidth = end - start
     const nextWidth = clamp(currentWidth * factor, MIN_TIMELINE_RANGE, 1)
-    const anchor = viewStartRatio + currentWidth * clamp(anchorRatio, 0, 1)
+    const anchor = start + currentWidth * clamp(anchorRatio, 0, 1)
     const nextStart = anchor - nextWidth * clamp(anchorRatio, 0, 1)
     setVisibleRange(nextStart, nextStart + nextWidth)
-  }, [setVisibleRange, viewEndRatio, viewStartRatio])
+  }, [setVisibleRange])
 
   const panTimeline = useCallback((deltaRatio: number) => {
-    const width = viewEndRatio - viewStartRatio
-    setVisibleRange(viewStartRatio + deltaRatio, viewStartRatio + deltaRatio + width)
-  }, [setVisibleRange, viewEndRatio, viewStartRatio])
+    const { start, end } = visibleRangeRef.current
+    setVisibleRange(start + deltaRatio, end + deltaRatio)
+  }, [setVisibleRange])
 
   const placeLineOnTimeline = (id: string, requestedTimeMs: number) => {
     const isRejected = rejectedOverlapIds.has(id)
@@ -2645,17 +2655,57 @@ function App() {
     window.addEventListener('pointercancel', onUp)
   }
 
-  const handleTimelineWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
+  const handleTimelineWheel = useCallback((event: WheelEvent) => {
     event.preventDefault()
-    const rect = event.currentTarget.getBoundingClientRect()
+    const rect = (event.currentTarget as HTMLDivElement).getBoundingClientRect()
     const anchor = clamp((event.clientX - rect.left) / Math.max(1, rect.width), 0, 1)
+    const deltaX = Number.isFinite(event.deltaX) ? event.deltaX : 0
+    const deltaY = Number.isFinite(event.deltaY) ? event.deltaY : 0
+    const dominantDelta = Math.abs(deltaX) >= Math.abs(deltaY) ? deltaX : deltaY
+    const deltaScale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? rect.width : 1
+    const normalizedDelta = dominantDelta * deltaScale
+    if (!normalizedDelta) return
     if (event.altKey || event.ctrlKey || event.metaKey) {
-      zoomTimelineAt(event.deltaY > 0 ? 1.18 : 0.84, anchor)
-      return
+      pendingTimelineWheelRef.current = {
+        mode: 'zoom',
+        factor: normalizedDelta > 0 ? 1.18 : 0.84,
+        anchorRatio: anchor,
+      }
+    } else {
+      const pending = pendingTimelineWheelRef.current
+      const width = visibleRangeRef.current.end - visibleRangeRef.current.start
+      const deltaRatio = (normalizedDelta / Math.max(1, rect.width)) * width
+      pendingTimelineWheelRef.current = {
+        mode: 'pan',
+        deltaRatio: pending?.mode === 'pan' ? pending.deltaRatio + deltaRatio : deltaRatio,
+      }
     }
-    const direction = event.deltaX || event.deltaY
-    panTimeline((direction / Math.max(1, rect.width)) * visibleRangeRatio)
-  }
+    if (timelineWheelFrameRef.current !== null) return
+    timelineWheelFrameRef.current = window.requestAnimationFrame(() => {
+      timelineWheelFrameRef.current = null
+      const pending = pendingTimelineWheelRef.current
+      pendingTimelineWheelRef.current = null
+      if (!pending) return
+      if (pending.mode === 'zoom') {
+        zoomTimelineAt(pending.factor, pending.anchorRatio)
+      } else {
+        panTimeline(pending.deltaRatio)
+      }
+    })
+  }, [panTimeline, zoomTimelineAt])
+
+  useEffect(() => {
+    const surface = analysisSurfaceRef.current
+    if (currentStep !== 3 || !surface) return
+    surface.addEventListener('wheel', handleTimelineWheel, { passive: false })
+    return () => surface.removeEventListener('wheel', handleTimelineWheel)
+  }, [currentStep, handleTimelineWheel])
+
+  useEffect(() => () => {
+    if (timelineWheelFrameRef.current !== null) {
+      window.cancelAnimationFrame(timelineWheelFrameRef.current)
+    }
+  }, [])
 
   const beginPrecisionResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault()
@@ -3722,7 +3772,6 @@ function App() {
                   <div
                     ref={analysisSurfaceRef}
                     className="analysis-sync-surface"
-                    onWheel={handleTimelineWheel}
                   >
                     <div className="analysis-zoom-content">
                       <div className="waveform-view" onPointerDown={beginPrecisionScrub}>
