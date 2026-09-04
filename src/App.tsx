@@ -442,23 +442,24 @@ function WaveformCanvas({
   return <canvas ref={canvasRef} className="analysis-canvas" aria-label="媒体能量波形" />
 }
 
+const SPECTRUM_COLOR_STOPS: ReadonlyArray<readonly [number, number, number, number]> = [
+  [0, 4, 7, 12],
+  [0.18, 12, 25, 48],
+  [0.36, 54, 20, 83],
+  [0.54, 150, 25, 67],
+  [0.7, 229, 69, 42],
+  [0.84, 250, 171, 48],
+  [1, 255, 247, 218],
+]
+
 const spectrumColor = (intensity: number): [number, number, number] => {
-  const stops: Array<[number, number, number, number]> = [
-    [0, 4, 7, 12],
-    [0.18, 12, 25, 48],
-    [0.36, 54, 20, 83],
-    [0.54, 150, 25, 67],
-    [0.7, 229, 69, 42],
-    [0.84, 250, 171, 48],
-    [1, 255, 247, 218],
-  ]
   const value = clamp(intensity, 0, 1)
   const upperIndex = Math.max(
     1,
-    stops.findIndex(([position]) => position >= value),
+    SPECTRUM_COLOR_STOPS.findIndex(([position]) => position >= value),
   )
-  const lower = stops[upperIndex - 1]
-  const upper = stops[upperIndex] ?? stops[stops.length - 1]
+  const lower = SPECTRUM_COLOR_STOPS[upperIndex - 1]
+  const upper = SPECTRUM_COLOR_STOPS[upperIndex] ?? SPECTRUM_COLOR_STOPS[SPECTRUM_COLOR_STOPS.length - 1]
   const ratio = (value - lower[0]) / Math.max(0.0001, upper[0] - lower[0])
   return [
     Math.round(lower[1] + (upper[1] - lower[1]) * ratio),
@@ -466,6 +467,12 @@ const spectrumColor = (intensity: number): [number, number, number] => {
     Math.round(lower[3] + (upper[3] - lower[3]) * ratio),
   ]
 }
+
+const SPECTRUM_RGBA = Array.from({ length: 256 }, (_, index) => {
+  const intensity = index / 255
+  const [red, green, blue] = spectrumColor(intensity)
+  return [red, green, blue, Math.round(Math.pow(intensity, 0.62) * 255)] as const
+})
 
 const attenuateNonVocalSpectrum = (columns: number[][]) => {
   if (!columns.length) return columns
@@ -481,11 +488,14 @@ const attenuateNonVocalSpectrum = (columns: number[][]) => {
     if (frequency <= 4_500) return 1
     return 0.12 + ((9_000 - frequency) / 4_500) * 0.88
   }
+  const bandWeights = Array.from({ length: bandCount }, (_, bandIndex) =>
+    vocalWeight(bandFrequency(bandIndex)),
+  )
   const voiceScores = columns.map((column) => {
     let weightedEnergy = 0
     let weightTotal = 0
     column.forEach((value, bandIndex) => {
-      const weight = vocalWeight(bandFrequency(bandIndex))
+      const weight = bandWeights[bandIndex] ?? 0
       weightedEnergy += Math.pow(Math.max(0, value - 0.22), 2) * weight
       weightTotal += weight
     })
@@ -517,113 +527,146 @@ const attenuateNonVocalSpectrum = (columns: number[][]) => {
     )
     const timeGain = 0.1 + Math.pow(voiceGate, 0.72) * 0.9
     return column.map((value, bandIndex) =>
-      clamp(value * vocalWeight(bandFrequency(bandIndex)) * timeGain, 0, 1),
+      clamp(value * (bandWeights[bandIndex] ?? 0) * timeGain, 0, 1),
     )
   })
 }
 
 function SpectrumCanvas({
   columns,
+  viewStartRatio,
+  viewEndRatio,
   visibleStartMs,
   visibleDurationMs,
 }: {
   columns: number[][]
+  viewStartRatio: number
+  viewEndRatio: number
   visibleStartMs: number
   visibleDurationMs: number
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null)
-  const vocalColumns = useMemo(
-    () => attenuateNonVocalSpectrum(columns),
-    [columns],
-  )
+  const bitmapRef = useRef<{
+    columns: number[][]
+    height: number
+    canvas: HTMLCanvasElement
+  } | null>(null)
 
-  useEffect(() => {
+  const draw = useCallback(() => {
     const canvas = canvasRef.current
     if (!canvas) return
-    const draw = () => {
-      const width = Math.max(1, Math.floor(canvas.clientWidth))
-      const height = Math.max(1, Math.floor(canvas.clientHeight))
-      const dpr = Math.min(window.devicePixelRatio || 1, 2)
-      canvas.width = Math.floor(width * dpr)
-      canvas.height = Math.floor(height * dpr)
-      const context = canvas.getContext('2d')
-      if (!context) return
-      context.setTransform(dpr, 0, 0, dpr, 0, 0)
-      const theme = readCanvasTheme(canvas)
-      context.fillStyle = theme.background
-      context.fillRect(0, 0, width, height)
-      if (!vocalColumns.length) return
-      const bandCount = Math.max(1, vocalColumns[0]?.length ?? 1)
-      const image = context.createImageData(width, height)
-      for (let x = 0; x < width; x += 1) {
-        const sourcePosition =
-          (x / Math.max(1, width - 1)) * (vocalColumns.length - 1)
-        const leftIndex = Math.floor(sourcePosition)
-        const rightIndex = Math.min(vocalColumns.length - 1, leftIndex + 1)
-        const mix = sourcePosition - leftIndex
-        const left = vocalColumns[leftIndex] ?? []
-        const right = vocalColumns[rightIndex] ?? left
+    const width = Math.max(1, Math.floor(canvas.clientWidth))
+    const height = Math.max(1, Math.floor(canvas.clientHeight))
+    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const backingWidth = Math.floor(width * dpr)
+    const backingHeight = Math.floor(height * dpr)
+    if (canvas.width !== backingWidth) canvas.width = backingWidth
+    if (canvas.height !== backingHeight) canvas.height = backingHeight
+    const context = canvas.getContext('2d')
+    if (!context) return
+    context.setTransform(dpr, 0, 0, dpr, 0, 0)
+    const theme = readCanvasTheme(canvas)
+    context.fillStyle = theme.background
+    context.fillRect(0, 0, width, height)
+    if (!columns.length) return
+
+    let bitmap = bitmapRef.current
+    if (!bitmap || bitmap.columns !== columns || bitmap.height !== height) {
+      const bitmapCanvas = document.createElement('canvas')
+      bitmapCanvas.width = Math.max(1, columns.length)
+      bitmapCanvas.height = height
+      const bitmapContext = bitmapCanvas.getContext('2d')
+      if (!bitmapContext) return
+      const bandCount = Math.max(1, columns[0]?.length ?? 1)
+      const image = bitmapContext.createImageData(bitmapCanvas.width, height)
+      for (let x = 0; x < bitmapCanvas.width; x += 1) {
+        const column = columns[x] ?? []
         for (let y = 0; y < height; y += 1) {
           const bandPosition =
             ((height - 1 - y) / Math.max(1, height - 1)) * (bandCount - 1)
           const lowBand = Math.floor(bandPosition)
           const highBand = Math.min(bandCount - 1, lowBand + 1)
           const bandMix = bandPosition - lowBand
-          const leftEnergy =
-            (left[lowBand] ?? 0) * (1 - bandMix) +
-            (left[highBand] ?? 0) * bandMix
-          const rightEnergy =
-            (right[lowBand] ?? 0) * (1 - bandMix) +
-            (right[highBand] ?? 0) * bandMix
           const intensity = Math.pow(
-            clamp(leftEnergy * (1 - mix) + rightEnergy * mix, 0, 1),
+            clamp(
+              (column[lowBand] ?? 0) * (1 - bandMix) +
+                (column[highBand] ?? 0) * bandMix,
+              0,
+              1,
+            ),
             0.82,
           )
-          const [red, green, blue] = spectrumColor(intensity)
-          const offset = (y * width + x) * 4
+          const [red, green, blue, alpha] =
+            SPECTRUM_RGBA[Math.min(255, Math.round(intensity * 255))]
+          const offset = (y * bitmapCanvas.width + x) * 4
           image.data[offset] = red
           image.data[offset + 1] = green
           image.data[offset + 2] = blue
-          image.data[offset + 3] = Math.round(Math.pow(intensity, 0.62) * 255)
+          image.data[offset + 3] = alpha
         }
       }
-      const bitmap = document.createElement('canvas')
-      bitmap.width = width
-      bitmap.height = height
-      bitmap.getContext('2d')?.putImageData(image, 0, 0)
-      context.drawImage(bitmap, 0, 0, width, height)
-      drawTimeGrid(
-        context,
-        width,
-        height,
-        visibleStartMs,
-        visibleDurationMs,
-        theme.gridMajor,
-        theme.gridMinor,
-      )
-      const minFrequency = 35
-      const maxFrequency = 20_000
-      context.font = '10px "Segoe UI", sans-serif'
-      context.textAlign = 'right'
-      context.textBaseline = 'middle'
-      ;[60, 250, 1_000, 4_000, 12_000].forEach((frequency) => {
-        const ratio =
-          Math.log(frequency / minFrequency) /
-          Math.log(maxFrequency / minFrequency)
-        const y = height - ratio * height
-        context.fillStyle = theme.guide
-        context.fillRect(0, Math.round(y), width, 1)
-        context.fillStyle = theme.label
-        context.fillText(
-          frequency >= 1_000 ? `${frequency / 1_000}k` : `${frequency}`,
-          width - 6,
-          clamp(y, 8, height - 8),
-        )
-      })
+      bitmapContext.putImageData(image, 0, 0)
+      bitmap = { columns, height, canvas: bitmapCanvas }
+      bitmapRef.current = bitmap
     }
+
+    const sourceStart = clamp(viewStartRatio, 0, 1) * bitmap.canvas.width
+    const sourceEnd = clamp(viewEndRatio, viewStartRatio, 1) * bitmap.canvas.width
+    context.imageSmoothingEnabled = true
+    context.imageSmoothingQuality = 'high'
+    context.drawImage(
+      bitmap.canvas,
+      sourceStart,
+      0,
+      Math.max(1, sourceEnd - sourceStart),
+      height,
+      0,
+      0,
+      width,
+      height,
+    )
+    drawTimeGrid(
+      context,
+      width,
+      height,
+      visibleStartMs,
+      visibleDurationMs,
+      theme.gridMajor,
+      theme.gridMinor,
+    )
+    const minFrequency = 35
+    const maxFrequency = 20_000
+    context.font = '10px "Segoe UI", sans-serif'
+    context.textAlign = 'right'
+    context.textBaseline = 'middle'
+    ;[60, 250, 1_000, 4_000, 12_000].forEach((frequency) => {
+      const ratio =
+        Math.log(frequency / minFrequency) /
+        Math.log(maxFrequency / minFrequency)
+      const y = height - ratio * height
+      context.fillStyle = theme.guide
+      context.fillRect(0, Math.round(y), width, 1)
+      context.fillStyle = theme.label
+      context.fillText(
+        frequency >= 1_000 ? `${frequency / 1_000}k` : `${frequency}`,
+        width - 6,
+        clamp(y, 8, height - 8),
+      )
+    })
+  }, [columns, viewEndRatio, viewStartRatio, visibleDurationMs, visibleStartMs])
+
+  const drawRef = useRef(draw)
+  drawRef.current = draw
+
+  useEffect(() => {
     draw()
-    const observer = new ResizeObserver(draw)
-    const themeObserver = new MutationObserver(draw)
+  }, [draw])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const observer = new ResizeObserver(() => drawRef.current())
+    const themeObserver = new MutationObserver(() => drawRef.current())
     observer.observe(canvas)
     themeObserver.observe(document.documentElement, {
       attributes: true,
@@ -633,7 +676,7 @@ function SpectrumCanvas({
       observer.disconnect()
       themeObserver.disconnect()
     }
-  }, [visibleDurationMs, visibleStartMs, vocalColumns])
+  }, [])
 
   return <canvas ref={canvasRef} className="analysis-canvas" aria-label="55 Hz 到 12 kHz 频谱图" />
 }
@@ -1147,13 +1190,10 @@ function App() {
       }),
     ]
   }, [viewEndRatio, viewStartRatio, waveform])
-  const visibleSpectrum = useMemo(() => {
-    if (!spectrum.length) return []
-    const source = spectrum
-    const start = Math.floor(viewStartRatio * source.length)
-    const end = Math.max(start + 1, Math.ceil(viewEndRatio * source.length))
-    return source.slice(start, end)
-  }, [spectrum, viewEndRatio, viewStartRatio])
+  const vocalSpectrum = useMemo(
+    () => attenuateNonVocalSpectrum(spectrum),
+    [spectrum],
+  )
   const playbackLineId = useMemo(() => {
     const candidate = [...timedLines]
       .reverse()
@@ -3781,9 +3821,11 @@ function App() {
                           visibleStartMs={visibleStartMs}
                           visibleDurationMs={visibleDurationMs}
                         />
-                      ) : waveformMode === 'voice' && visibleSpectrum.length ? (
+                      ) : waveformMode === 'voice' && vocalSpectrum.length ? (
                         <SpectrumCanvas
-                          columns={visibleSpectrum}
+                          columns={vocalSpectrum}
+                          viewStartRatio={viewStartRatio}
+                          viewEndRatio={viewEndRatio}
                           visibleStartMs={visibleStartMs}
                           visibleDurationMs={visibleDurationMs}
                         />
