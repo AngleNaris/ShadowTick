@@ -15,6 +15,9 @@ if (-not (Test-Path -LiteralPath $python)) {
 
 uv pip install --python $python -e "${sidecar}[sofa,bundle]"
 
+& $python (Join-Path $PSScriptRoot 'prepare-pronunciation.py')
+if ($LASTEXITCODE -ne 0) { throw 'Pronunciation assets setup failed' }
+
 $sofaRoot = Join-Path $sidecar 'vendor\SOFA'
 if (-not (Test-Path -LiteralPath $sofaRoot)) {
     New-Item -ItemType Directory -Force -Path (Split-Path $sofaRoot) | Out-Null

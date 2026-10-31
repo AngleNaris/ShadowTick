@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/AngleNaris/ShadowTick/releases/tag/v1.0.1"><strong>下载 v1.0.1</strong></a>
+  <a href="https://github.com/AngleNaris/ShadowTick/releases/tag/v1.1.0"><strong>下载 v1.1.0</strong></a>
   &nbsp;·&nbsp;
   <a href="#四步工作流">工作流</a>
   &nbsp;·&nbsp;
@@ -37,14 +37,14 @@ ShadowTick 是一个 Windows 歌词与字幕打轴工具。它把素材导入、
 
 <table>
   <tr>
-    <td width="33%" valign="top"><b>导入与打轴</b><br><sub>导入音频、视频、纯文本、LRC、SRT 或 ASS，使用播放头和键盘快速写入时间点。</sub></td>
-    <td width="33%" valign="top"><b>精确编辑</b><br><sub>在波形与时间线上移动剪辑块、调整入点和出点，并按需开关邻近剪辑块吸附。</sub></td>
-    <td width="33%" valign="top"><b>检查与导出</b><br><sub>预览滚动歌词，检查时间冲突，导出 LRC、SRT 和 ASS 逐字字幕。</sub></td>
+    <td width="33%" valign="top"><b>导入与打轴</b>   <sub>导入音频、视频、纯文本、LRC、SRT 或 ASS，使用播放头和键盘快速写入时间点。</sub></td>
+    <td width="33%" valign="top"><b>精确编辑</b>   <sub>在波形与时间线上移动剪辑块、调整入点和出点，并按需开关邻近剪辑块吸附。</sub></td>
+    <td width="33%" valign="top"><b>检查与导出</b>   <sub>预览滚动歌词，检查时间冲突，导出 LRC、SRT 和 ASS 逐字字幕。</sub></td>
   </tr>
   <tr>
-    <td valign="top"><b>本地 AI</b><br><sub>分离人声后使用多语种 Whisper 识别，再按字符匹配中、英、日、韩歌词。</sub></td>
-    <td valign="top"><b>可撤销草稿</b><br><sub>AI 结果先进入草稿，确认后才写入时间线，并可通过撤销恢复。</sub></td>
-    <td valign="top"><b>主题系统</b><br><sub>支持浅色、深色主题和自定义强调色，界面衍生色会随强调色更新。</sub></td>
+    <td valign="top"><b>本地 AI</b>   <sub>分离人声后使用多语种 Whisper 识别，再按字符匹配中、英、日、韩歌词。</sub></td>
+    <td valign="top"><b>可撤销草稿</b>   <sub>AI 结果先进入草稿，确认后才写入时间线，并可通过撤销恢复。</sub></td>
+    <td valign="top"><b>主题系统</b>   <sub>支持浅色、深色主题和自定义强调色，界面衍生色会随强调色更新。</sub></td>
   </tr>
 </table>
 
@@ -57,7 +57,17 @@ ShadowTick 是一个 Windows 歌词与字幕打轴工具。它把素材导入、
 
 项目状态可以保存为 `.shadowlrc` 文件。该文件记录歌词、时间码、波形缓存、吸附状态和编辑位置；媒体文件需要在另一台设备上重新关联。
 
+### 可选逐字制作（v1.1.0）
+
+在「精确编辑」切换到「逐字」，选择一行即可制作 KTV 字点。跟随音频或视频按 `Enter` 记录每个字头，末字再按一次记录出点；`Backspace` 撤回本次最后一个点，`Escape` 取消本次录制。原文单元可直接拖入轨道，拖动字块或边缘调整时间；Shift 多选后右键合并，剪刀工具点击文字或轨道位置拆分。支持波形／人声频谱切换，拖动播放头试听后恢复原播放状态。
+
+字点随工程保存，切回整行后仍保留，使用同一套撤销/重做。ASS 按实际字长与停顿连续染色；无逐字的行按整行显示，未完成或无效的逐字行需要先修正，再导出 ASS。LRC / SRT 保留行级时间。
+
+桌面端逐字工具栏提供「AI 对齐」：在固定行区间内用 SOFA 对齐原歌词，单行结果先进入候选，可在原轨道精修、对比原结果、应用或放弃；应用后仍需试听确认，支持撤销。右键或 `Shift + F10` 可打开批量菜单，生成全部已定时行或未完成行。批量任务逐行完成、逐行应用并进入撤销历史；取消保留已完成结果，失败或已被修改的行不会被旧结果覆盖。需要相应语言的 SOFA 模型；混合语言与数字需先整理为实际演唱文字。
+
 ## 本地 AI 对齐
+
+v1.1.0 的批量逐字对齐共用一次人声分离，并在任务内复用同语言 SOFA 模型；完成的行即时应用，取消保留已完成结果。生成期间被修改的行不会被旧结果覆盖。整行字符匹配支持短句的唯一精确命中；重复短句无法通过邻句位置消歧时仍保留未匹配状态。
 
 ShadowTick 的 AI 管线完全在本机运行：
 
@@ -76,32 +86,32 @@ FFmpeg 解码
 
 ## 支持格式
 
-| 类型 | 格式 |
-| --- | --- |
-| 媒体 | WAV、MP3、FLAC、M4A、AAC、OGG、MP4、MOV、MKV、WebM |
-| 歌词导入 | TXT、LRC、SRT、ASS / SSA |
-| 字幕导出 | LRC、SRT、ASS 逐字滚动字幕 |
-| 项目状态 | ShadowLrc (`.shadowlrc`) |
+| 类型   | 格式                                        |
+| ---- | ----------------------------------------- |
+| 媒体   | WAV、MP3、FLAC、M4A、AAC、OGG、MP4、MOV、MKV、WebM |
+| 歌词导入 | TXT、LRC、SRT、ASS / SSA                     |
+| 字幕导出 | LRC、SRT、ASS 逐字滚动字幕                        |
+| 项目状态 | ShadowLrc (`.shadowlrc`)                  |
 
 ## 快捷键
 
-| 快捷键 | 作用 |
-| --- | --- |
-| `Space` | 播放 / 暂停 |
-| `Enter` | 为选中行写入入点 |
-| `[` / `]` | 写入入点 / 出点 |
-| `←` / `→` | 按当前步长微调入点 |
-| `Shift + ←` / `Shift + →` | 整体微调选中区间 |
-| `↑` / `↓` | 切换选中行 |
-| `S` | 开关时间线吸附 |
-| `Delete` | 删除选中行或剪辑块 |
-| `Ctrl/Cmd + S` | 保存临时项目状态 |
+| 快捷键                       | 作用        |
+| ------------------------- | --------- |
+| `Space`                   | 播放 / 暂停   |
+| `Enter`                   | 为选中行写入入点  |
+| `[` / `]`                 | 写入入点 / 出点 |
+| `←` / `→`                 | 按当前步长微调入点 |
+| `Shift + ←` / `Shift + →` | 整体微调选中区间  |
+| `↑` / `↓`                 | 切换选中行     |
+| `S`                       | 开关时间线吸附   |
+| `Delete`                  | 删除选中行或剪辑块 |
+| `Ctrl/Cmd + S`            | 保存临时项目状态  |
 
 ## 下载哪个版本
 
-| 文件 | 适合谁 |
-| --- | --- |
-| [`ShadowTick-Setup-1.0.1.exe`](https://github.com/AngleNaris/ShadowTick/releases/download/v1.0.1/ShadowTick-Setup-1.0.1.exe) | 常规 Windows 安装程序，包含应用和本地 AI 运行时，不包含模型 |
+| 文件                                                                                                                           | 适合谁                                  |
+| ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| [`ShadowTick-Setup-1.1.0.exe`](https://github.com/AngleNaris/ShadowTick/releases/download/v1.1.0/ShadowTick-Setup-1.1.0.exe) | 常规 Windows 安装程序，包含应用和本地 AI 运行时，不包含模型 |
 
 安装完成后，在“设置 → 模型”中选择需要的模型。模型下载到当前用户的应用数据目录，后续对齐保持离线运行。
 

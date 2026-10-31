@@ -70,6 +70,42 @@ class TrustedAnchorTests(unittest.TestCase):
         self.assertEqual([anchor["id"] for anchor in anchors], ["b"])
         self.assertEqual(anchors[0]["startMs"], 10_000)
 
+    def test_unique_short_exact_match_is_anchor(self) -> None:
+        anchors = find_trusted_anchors(
+            [{"id": "a", "text": "我爱你"}],
+            [TimedWord("我爱你", 1.0, 2.0, 0.96)],
+        )
+        self.assertEqual([anchor["id"] for anchor in anchors], ["a"])
+
+    def test_repeated_short_phrase_uses_long_context_to_disambiguate(self) -> None:
+        lines = [
+            {"id": "before", "text": "前面的长句甲"},
+            {"id": "short", "text": "我爱你"},
+            {"id": "after", "text": "后面的长句乙"},
+        ]
+        words = [
+            TimedWord("我爱你", 0, .5, .96),
+            TimedWord("前面的长句甲", 1, 2, .96), TimedWord("我爱你", 2, 3, .96),
+            TimedWord("后面的长句乙", 4, 5, .96),
+        ]
+        self.assertEqual([a["id"] for a in find_trusted_anchors(lines, words)],
+                         ["before", "short", "after"])
+
+    def test_short_low_confidence_and_competing_lines_are_rejected(self):
+        line = {"id": "a", "text": "我爱你"}
+        self.assertEqual(find_trusted_anchors([line], [TimedWord("我爱你", 1, 2, .1)]), [])
+        self.assertEqual(find_trusted_anchors([line, {**line, 'id': 'b'}], [TimedWord("我爱你", 1, 2, .99)]), [])
+
+    def test_short_lines_never_reverse_word_order(self):
+        lines = [{'id': 'a', 'text': '你好'}, {'id': 'b', 'text': '再见'}]
+        words = [TimedWord('再见', 1, 2, .99), TimedWord('你好', 3, 4, .99)]
+        self.assertEqual([a['id'] for a in find_trusted_anchors(lines, words)], ['a'])
+
+    def test_repeated_short_phrase_without_context_is_rejected(self) -> None:
+        lines = [{"id": "a", "text": "我爱你"}]
+        words = [TimedWord("我爱你", 1, 2, .96), TimedWord("我爱你", 3, 4, .96)]
+        self.assertEqual(find_trusted_anchors(lines, words), [])
+
 
 if __name__ == "__main__":
     unittest.main()

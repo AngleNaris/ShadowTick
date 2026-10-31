@@ -194,6 +194,7 @@ def _run_sofa_inference(
     segment_root: Path,
     dictionary: Path | None,
     g2p: str,
+    runtime: dict | None = None,
 ) -> None:
     module_path = sofa_root / "onnx_infer.py"
     if not module_path.is_file():
@@ -205,8 +206,23 @@ def _run_sofa_inference(
     spec = importlib.util.spec_from_file_location("shadowtick_sofa_onnx", module_path)
     if spec is None or spec.loader is None:
         raise RuntimeError("Unable to load the SOFA ONNX runner")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = runtime.get('module') if runtime is not None else None
+    if module is None:
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        if runtime is not None:
+            runtime['module'] = module
+            create_session = module.create_session
+
+            def cached_session(model_path):
+                # Batch lines are grouped by language; retain only one model at a time.
+                if runtime.get('model_path') != model_path:
+                    runtime.pop('session', None)
+                    runtime['session'] = create_session(model_path)
+                    runtime['model_path'] = model_path
+                return runtime['session']
+
+            module.create_session = cached_session
     command = getattr(module, "infer", None)
     callback = getattr(command, "callback", None)
     if callback is None:
@@ -425,6 +441,49 @@ def _read_sofa_alignments(
     return results
 
 
+def _resolve_sofa_model(language: str):
+    sofa_root = Path(
+        os.environ.get("SHADOWTICK_SOFA_ROOT", str(_default_sofa_root()))
+    )
+    language = language if language in SOFA_LANGUAGE_LABELS else "zh"
+    language_label = SOFA_LANGUAGE_LABELS[language]
+    language_key = language.upper()
+    sofa_onnx_value = os.environ.get(f"SHADOWTICK_SOFA_{language_key}_ONNX", "")
+    if language == "zh" and not sofa_onnx_value:
+        sofa_onnx_value = os.environ.get("SHADOWTICK_SOFA_ONNX", "")
+    sofa_onnx = Path(sofa_onnx_value) if sofa_onnx_value else None
+    if (
+        not sofa_root.is_dir()
+        or sofa_onnx is None
+        or not sofa_onnx.is_file()
+    ):
+        raise RuntimeError(f"{language_label} SOFA 模型未安装，请在设置 > 模型中下载")
+    sofa_config = sofa_onnx.with_name("config.yaml")
+    if not sofa_config.is_file():
+        raise RuntimeError(f"{language_label} SOFA 模型未安装，请在设置 > 模型中下载")
+
+    dictionary: Path | None = None
+    g2p = "None" if language == "ko" else "Dictionary"
+    if language == "ko":
+        dictionary_words = _load_sofa_vocabulary(sofa_onnx.with_name("config.yaml"))
+    else:
+        dictionary_value = os.environ.get(
+            f"SHADOWTICK_SOFA_{language_key}_DICTIONARY",
+            "",
+        )
+        if language == "zh" and not dictionary_value:
+            dictionary_value = os.environ.get("SHADOWTICK_SOFA_DICTIONARY", "")
+        dictionary = Path(dictionary_value) if dictionary_value else (
+            sofa_root / "dictionary" / "opencpop-extension.txt"
+            if language == "zh"
+            else sofa_onnx.with_name("dictionary.txt")
+        )
+        if not dictionary.is_file():
+            raise RuntimeError(f"{language_label} SOFA 词典未安装，请在设置 > 模型中下载")
+        dictionary_words = _load_dictionary_words(dictionary)
+    return sofa_root, sofa_onnx, dictionary, g2p, dictionary_words
+
+
 def refine_with_sofa(
     vocal_path: Path,
     lines: list[dict],
@@ -448,57 +507,14 @@ def refine_with_sofa(
     if not anchors:
         return [], ["Whisper 未找到足够可信的歌词锚点，未生成错误时间码"], False
 
-    sofa_root = Path(
-        os.environ.get("SHADOWTICK_SOFA_ROOT", str(_default_sofa_root()))
-    )
     language = language if language in SOFA_LANGUAGE_LABELS else "zh"
-    language_label = SOFA_LANGUAGE_LABELS[language]
-    language_key = language.upper()
-    sofa_onnx_value = os.environ.get(f"SHADOWTICK_SOFA_{language_key}_ONNX", "")
-    if language == "zh" and not sofa_onnx_value:
-        sofa_onnx_value = os.environ.get("SHADOWTICK_SOFA_ONNX", "")
-    sofa_onnx = Path(sofa_onnx_value) if sofa_onnx_value else None
-    if (
-        not sofa_root.is_dir()
-        or sofa_onnx is None
-        or not sofa_onnx.is_file()
-    ):
-        return (
-            list(anchor_results.values()),
-            [f"{language_label} SOFA 模型未安装，仅保留可信的 Whisper 锚点"],
-            False,
-        )
-    sofa_config = sofa_onnx.with_name("config.yaml")
-    if not sofa_config.is_file():
-        return (
-            list(anchor_results.values()),
-            [f"{language_label} SOFA 模型未安装，仅保留可信的 Whisper 锚点"],
-            False,
-        )
-
-    dictionary: Path | None = None
-    g2p = "None" if language == "ko" else "Dictionary"
-    if language == "ko":
-        dictionary_words = _load_sofa_vocabulary(sofa_onnx.with_name("config.yaml"))
-    else:
-        dictionary_value = os.environ.get(
-            f"SHADOWTICK_SOFA_{language_key}_DICTIONARY",
-            "",
-        )
-        if language == "zh" and not dictionary_value:
-            dictionary_value = os.environ.get("SHADOWTICK_SOFA_DICTIONARY", "")
-        dictionary = Path(dictionary_value) if dictionary_value else (
-            sofa_root / "dictionary" / "opencpop-extension.txt"
-            if language == "zh"
-            else sofa_onnx.with_name("dictionary.txt")
-        )
-        if not dictionary.is_file():
-            return (
-                list(anchor_results.values()),
-                [f"{language_label} SOFA 词典未安装，仅保留可信的 Whisper 锚点"],
-                False,
-            )
-        dictionary_words = _load_dictionary_words(dictionary)
+    try:
+        sofa_root, sofa_onnx, dictionary, g2p, dictionary_words = _resolve_sofa_model(language)
+    except RuntimeError as error:
+        return list(anchor_results.values()), [str(error).replace('请在设置 > 模型中下载', '仅保留可信的 Whisper 锚点')], False
+    if language == "en":
+        from .pronunciation import extend_english_dictionary
+        dictionary, dictionary_words = extend_english_dictionary(dictionary, [line["text"] for line in lines], work_dir, sofa_onnx.with_name("config.yaml"))
     ranges, skipped_lines = _build_alignment_ranges(
         lines,
         anchors,

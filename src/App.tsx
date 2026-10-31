@@ -1,3 +1,5 @@
+import { KaraokePreview } from './components/KaraokePreview'
+import { playbackLineAt } from './lib/playbackClock'
 import {
   Activity,
   ArrowRight,
@@ -11,7 +13,6 @@ import {
   FileText,
   FolderOpen,
   History,
-  Magnet,
   Pause,
   Play,
   Redo2,
@@ -29,23 +30,32 @@ import {
 import {
   useCallback,
   useEffect,
+  memo,
   useMemo,
   useRef,
   useState,
     type ChangeEvent,
+    type HTMLAttributes,
     type DragEvent as ReactDragEvent,
     type KeyboardEvent as ReactKeyboardEvent,
     type MouseEvent as ReactMouseEvent,
     type PointerEvent as ReactPointerEvent,
 } from 'react'
 import { createPortal, flushSync } from 'react-dom'
-import { Button, IconButton } from './components/Ui'
+import { trackPointerDrag } from './lib/pointerDrag'
+import { duplicateLyricLine, moveLyricLine } from './lib/lyricRows'
+import { AiActionButton, Button, IconButton, ModePanel, SegmentedControl, TimelineSnapToggle, TimelineRangeNavigator, LyricProgressHeading } from './components/Ui'
+import { PrecisionWorkspace } from './components/Ui'
+import { WordTimingEditor } from './components/WordTimingEditor'
+import { beginMediaScrub } from './lib/mediaScrub'
+import { normalizeLineWords, reconcileWords, wordTimingStatus } from './lib/wordTiming'
 import { SettingsDialog } from './components/SettingsDialog'
 import { buildAss, buildLrc, buildSrt, downloadText, validateLines } from './lib/exporters'
 import {
   detectLyricsTextFormat,
   parseImportedFile,
   parseLyricsText,
+  restoreLrcTiming,
 } from './lib/parsers'
 import {
   getRecentSession,
@@ -66,9 +76,12 @@ import {
   isValidTimingRange,
   retainValidTimedIds,
   roundTo,
+  magneticSnap,
+  timelineWheelDelta,
 } from './lib/time'
 import type {
   LyricLine,
+  LyricWord,
   RecognitionState,
   WaveformChannels,
   WaveformPeak,
@@ -130,6 +143,8 @@ interface TemporaryWorkState {
   globalOffsetMs: number
   snapMs: number
   snapEnabled?: boolean
+  wordZoom?: number
+  precisionMode?: 'line' | 'word'
 }
 
 interface TimelineClipboardItem {
@@ -163,7 +178,7 @@ const createEditSnapshot = (
   timedIds: Set<string>,
   rejectedOverlapIds: Set<string>,
 ): EditSnapshot => ({
-  lines: lines.map((line) => ({ ...line })),
+  lines: structuredClone(lines),
   timedIds: [...timedIds].sort(),
   rejectedOverlapIds: [...rejectedOverlapIds].sort(),
 })
@@ -761,7 +776,7 @@ function LyricRow({
   onChange,
   onBeginEdit,
   onFinishEdit,
-  onDragStart,
+  dragProps,
   onContextMenu,
 }: {
   line: LyricLine
@@ -775,7 +790,7 @@ function LyricRow({
   onChange: (patch: Partial<LyricLine>) => void
   onBeginEdit: () => void
   onFinishEdit: () => void
-  onDragStart: (event: ReactDragEvent<HTMLDivElement>) => void
+  dragProps: HTMLAttributes<HTMLDivElement>
   onContextMenu: (event: ReactMouseEvent<HTMLDivElement>) => void
 }) {
   const inputRef = useRef<HTMLInputElement>(null)
@@ -788,6 +803,7 @@ function LyricRow({
 
   return (
     <div
+      {...dragProps}
       data-line-id={line.id}
       className={`lyric-row ${focused ? 'is-focused' : ''} ${active ? 'is-active' : ''} ${timed ? 'is-timed' : 'is-draggable'} ${conflict ? 'has-conflict' : ''} ${editing ? 'is-editing' : ''}`}
       onClick={onSelect}
@@ -797,11 +813,11 @@ function LyricRow({
         onBeginEdit()
       }}
       onContextMenu={onContextMenu}
-      draggable={(!timed || conflict) && !editing}
-      onDragStart={onDragStart}
+      draggable={!editing}
       role="row"
       tabIndex={0}
       onKeyDown={(event) => {
+        dragProps.onKeyDown?.(event)
         if (event.key === 'Enter') {
           event.preventDefault()
           event.stopPropagation()
@@ -836,8 +852,36 @@ function LyricRow({
   )
 }
 
+const MemoLyricRowContent = memo(LyricRow)
+
+function MemoLyricRow(props: Parameters<typeof LyricRow>[0]) {
+  const latest = useRef(props)
+  latest.current = props
+  // Keep event handlers fresh without repainting unchanged row content on clock ticks.
+  const handlers = useMemo(() => ({
+    onSelect: () => latest.current.onSelect(),
+    onChange: (patch: Partial<LyricLine>) => latest.current.onChange(patch),
+    onBeginEdit: () => latest.current.onBeginEdit(),
+    onFinishEdit: () => latest.current.onFinishEdit(),
+    onContextMenu: (event: ReactMouseEvent<HTMLDivElement>) => latest.current.onContextMenu(event),
+    dragProps: {
+      title: props.dragProps.title,
+      onDragStart: (event: ReactDragEvent<HTMLDivElement>) => latest.current.dragProps.onDragStart?.(event),
+      onDragOver: (event: ReactDragEvent<HTMLDivElement>) => latest.current.dragProps.onDragOver?.(event),
+      onDragLeave: (event: ReactDragEvent<HTMLDivElement>) => latest.current.dragProps.onDragLeave?.(event),
+      onDragEnd: (event: ReactDragEvent<HTMLDivElement>) => latest.current.dragProps.onDragEnd?.(event),
+      onDrop: (event: ReactDragEvent<HTMLDivElement>) => latest.current.dragProps.onDrop?.(event),
+      onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => latest.current.dragProps.onKeyDown?.(event),
+    },
+  }), [props.dragProps.title])
+  return <MemoLyricRowContent {...props} {...handlers} />
+}
+
 function App() {
   const [currentStep, setCurrentStep] = useState<WorkStep>(1)
+  const [wordBusy, setWordBusy] = useState(false)
+  const [wordZoom, setWordZoom] = useState(1)
+  const [precisionMode, setPrecisionMode] = useState<'line' | 'word'>('line')
   const [outputBaseName, setOutputBaseName] = useState('shadow-lrc')
   const [lines, setLines] = useState<LyricLine[]>(INITIAL_LINES)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
@@ -847,6 +891,7 @@ function App() {
   const [rejectedOverlapIds, setRejectedOverlapIds] = useState<Set<string>>(new Set())
   const [focusedLineId, setFocusedLineId] = useState<string | null>(null)
   const [currentTimeMs, setCurrentTimeMs] = useState(0)
+  const [playbackLineId, setPlaybackLineId] = useState<string | undefined>()
   const [durationMs, setDurationMs] = useState(DEFAULT_DURATION_MS)
   const [isPlaying, setIsPlaying] = useState(false)
   const [isScrubbing, setIsScrubbing] = useState(false)
@@ -892,24 +937,26 @@ function App() {
   const workStateInputRef = useRef<HTMLInputElement>(null)
   const lyricLineNumbersRef = useRef<HTMLDivElement>(null)
   const timelineRef = useRef<HTMLDivElement>(null)
+  const cancelTimelineDragRef = useRef<(() => void) | null>(null)
   const analysisSurfaceRef = useRef<HTMLDivElement>(null)
-  const precisionLayoutRef = useRef<HTMLDivElement>(null)
   const lyricContextMenuRef = useRef<HTMLDivElement>(null)
+  const rowDropMarkerRef = useRef<HTMLElement | null>(null)
   const lastLyricContextMenuRef = useRef<LyricContextMenuState | null>(null)
   const recentAreaRef = useRef<HTMLDivElement>(null)
   const timingLyricsRef = useRef<HTMLDivElement>(null)
   const precisionLyricsRef = useRef<HTMLDivElement>(null)
   const exportLyricsRef = useRef<HTMLDivElement>(null)
   const timingRowRefs = useRef(new Map<string, HTMLElement>())
-  const wizardMainRef = useRef<HTMLElement>(null)
+  const wizardMainRef = useRef<HTMLElement | null>(null)
   const objectUrlRef = useRef('')
   const recentSessionIdRef = useRef<string>(crypto.randomUUID())
   const scrubWasPlayingRef = useRef(false)
   const playbackPositionRef = useRef(0)
+  const playbackLineIdRef = useRef<string | undefined>()
   const playbackStateSyncRef = useRef(0)
   const transportProgressRef = useRef<HTMLSpanElement>(null)
   const transportHeadRef = useRef<HTMLSpanElement>(null)
-  const transportClockRef = useRef<HTMLElement>(null)
+  const transportClockRef = useRef<HTMLElement | null>(null)
   const analysisPlayheadRef = useRef<HTMLDivElement>(null)
   const timelineClipboardRef = useRef<TimelineClipboardItem[]>([])
   const timelineSelectionAnchorRef = useRef<string | null>(null)
@@ -1052,7 +1099,7 @@ function App() {
     lastCommittedSnapshotRef.current = snapshot
     currentEditSnapshotRef.current = snapshot
     const validIds = new Set(snapshot.lines.map((line) => line.id))
-    setLines(snapshot.lines.map((line) => ({ ...line })))
+    setLines(structuredClone(snapshot.lines))
     setTimedIds(new Set(snapshot.timedIds))
     setRejectedOverlapIds(new Set(snapshot.rejectedOverlapIds))
     setSelectedIds((previous) => {
@@ -1194,13 +1241,14 @@ function App() {
     () => attenuateNonVocalSpectrum(spectrum),
     [spectrum],
   )
-  const playbackLineId = useMemo(() => {
-    const candidate = [...timedLines]
-      .reverse()
-      .find(({ line }) => currentTimeMs >= line.startMs)
-    return candidate?.line.id
-  }, [currentTimeMs, timedLines])
   const validation = useMemo(() => validateLines(lines), [lines])
+  useEffect(() => {
+    if (mediaUrl && isPlaying) return
+    const nextLineId = playbackLineAt(timedLines, currentTimeMs)
+    if (playbackLineIdRef.current === nextLineId) return
+    playbackLineIdRef.current = nextLineId
+    setPlaybackLineId(nextLineId)
+  }, [currentTimeMs, isPlaying, mediaUrl, timedLines])
   const conflictIds = useMemo(
     () => new Set(rejectedOverlapIds),
     [rejectedOverlapIds],
@@ -1276,7 +1324,7 @@ function App() {
       const current = lines.find((line) => line.id === id)
       const updated = current ? { ...current, ...patch } : undefined
       setLines((previous) =>
-        previous.map((line) => (line.id === id ? { ...line, ...patch } : line)),
+        previous.map((line) => (line.id === id ? { ...line, ...patch, ...(patch.text !== undefined ? { words: reconcileWords(line.words, patch.text) } : {}) } : line)),
       )
       if (changesTime) {
         setTimedIds((previous) => {
@@ -1497,6 +1545,83 @@ function App() {
     setNotice('已插入歌词行')
   }, [lines])
 
+  const duplicateLine = (id: string) => {
+    if (!lines.some((line) => line.id === id)) return
+    commitPendingHistory()
+    const copyId = makeId()
+    const nextLines = duplicateLyricLine(lines, id, copyId)
+    const nextTimedIds = new Set(timedIds)
+    if (timedIds.has(id)) nextTimedIds.add(copyId)
+    flushSync(() => {
+      setLines(nextLines)
+      setTimedIds(nextTimedIds)
+      setRejectedOverlapIds(findTimingConflictIds(nextLines, nextTimedIds))
+    })
+    commitPendingHistory()
+    setSelectedIds(new Set([copyId]))
+    setFocusedLineId(copyId)
+    setLyricContextMenu(null)
+    setNotice('已在下方复制一行，保留原时间；重叠时间可重新调整')
+  }
+
+  const clearRowDropMarker = () => {
+    rowDropMarkerRef.current?.removeAttribute('data-drop-position')
+    rowDropMarkerRef.current = null
+  }
+  const reorderLine = (id: string, targetId: string, after: boolean) => {
+    clearRowDropMarker()
+    const next = moveLyricLine(lines, id, targetId, after)
+    if (next === lines) return
+    commitPendingHistory()
+    flushSync(() => {
+      setLines(next)
+      setRejectedOverlapIds(findTimingConflictIds(next, timedIds))
+    })
+    commitPendingHistory()
+    setFocusedLineId(id)
+    setNotice('已调整歌词行顺序，原时间保持不变；可撤销')
+  }
+  const rowDragProps = (line: LyricLine, index: number): HTMLAttributes<HTMLDivElement> => ({
+    draggable: editingLineId !== line.id,
+    title: '拖动调整行顺序；Alt + 上/下方向键也可移动',
+    onDragStart(event) {
+      event.dataTransfer.effectAllowed = 'copyMove'
+      event.dataTransfer.setData('application/x-shadow-lrc-row', line.id)
+      if (!timedIds.has(line.id) || conflictIds.has(line.id)) {
+        event.dataTransfer.setData('application/x-shadow-lrc-line', line.id)
+      }
+      event.dataTransfer.setData('text/plain', line.text)
+    },
+    onDragOver(event) {
+      if (!event.dataTransfer.types.includes('application/x-shadow-lrc-row')) return
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'move'
+      clearRowDropMarker()
+      const rect = event.currentTarget.getBoundingClientRect()
+      event.currentTarget.dataset.dropPosition = event.clientY >= rect.top + rect.height / 2 ? 'after' : 'before'
+      rowDropMarkerRef.current = event.currentTarget
+    },
+    onDragLeave(event) {
+      if (!event.currentTarget.contains(event.relatedTarget as Node | null)) clearRowDropMarker()
+    },
+    onDragEnd: clearRowDropMarker,
+    onDrop(event) {
+      const id = event.dataTransfer.getData('application/x-shadow-lrc-row')
+      if (!id) return
+      event.preventDefault()
+      const rect = event.currentTarget.getBoundingClientRect()
+      reorderLine(id, line.id, event.clientY >= rect.top + rect.height / 2)
+    },
+    onKeyDown(event) {
+      if (editingLineId === line.id || !event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return
+      event.preventDefault()
+      event.stopPropagation()
+      const after = event.key === 'ArrowDown'
+      const target = lines[index + (after ? 1 : -1)]
+      if (target) reorderLine(line.id, target.id, after)
+    },
+  })
+
   const deleteLine = useCallback((id: string) => {
     setLines((previous) => previous.filter((line) => line.id !== id))
     setTimedIds((previous) => {
@@ -1710,6 +1835,16 @@ function App() {
 
   const togglePlayback = useCallback(() => {
     const audio = mediaRef.current
+    const line = currentStep === 3 && precisionMode === 'word' ? lines.find(item => item.id === firstSelectedId) ?? lines[0] : undefined
+    if (line && (audio ? audio.paused : !isPlaying)) {
+      const position = mediaUrl && audio ? audio.currentTime * 1000 : playbackPositionRef.current
+      if (position < line.startMs || position >= line.endMs) {
+        playbackPositionRef.current = line.startMs
+        if (audio) audio.currentTime = line.startMs / 1000
+        paintPlaybackPosition(line.startMs)
+        setCurrentTimeMs(line.startMs)
+      }
+    }
     if (mediaUrl && audio) {
       if (audio.paused) {
         const restoreMs = clamp(
@@ -1733,7 +1868,7 @@ function App() {
       return
     }
     setIsPlaying((playing) => !playing)
-  }, [mediaUrl, paintPlaybackPosition, playbackDurationMs])
+  }, [mediaUrl, paintPlaybackPosition, playbackDurationMs, currentStep, precisionMode, lines, firstSelectedId, isPlaying])
 
   const seekBy = (amount: number) => {
     const next = clamp(playbackPositionRef.current + amount, 0, playbackDurationMs)
@@ -1744,11 +1879,11 @@ function App() {
   }
 
   const seekTo = useCallback(
-    (ms: number) => {
+    (ms: number, syncState = true) => {
       const next = clamp(ms, 0, playbackDurationMs)
       playbackPositionRef.current = next
       paintPlaybackPosition(next)
-      setCurrentTimeMs(next)
+      if (syncState) setCurrentTimeMs(next)
       if (mediaRef.current && mediaUrl) mediaRef.current.currentTime = next / 1000
     },
     [mediaUrl, paintPlaybackPosition, playbackDurationMs],
@@ -1883,6 +2018,9 @@ function App() {
   const handleMedia = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
     if (!file) return
+    event.currentTarget.value = ''
+    mediaRef.current?.pause()
+    setIsPlaying(false)
     recentSessionIdRef.current = crypto.randomUUID()
     if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current)
     const url = URL.createObjectURL(file)
@@ -2011,7 +2149,7 @@ function App() {
       lines,
       timedIds: [...timedIds],
       selectedId: firstSelectedId,
-      currentTimeMs,
+      currentTimeMs: playbackPositionRef.current,
       durationMs,
       playbackRate,
       mediaName,
@@ -2022,6 +2160,8 @@ function App() {
       globalOffsetMs,
       snapMs,
       snapEnabled,
+      precisionMode,
+      wordZoom,
     }
     downloadText(
       `${outputBaseName.trim() || 'shadow-lrc'}.shadowlrc`,
@@ -2045,12 +2185,16 @@ function App() {
     timedIds,
     waveform,
     waveformMode,
+    precisionMode,
+    wordZoom,
   ])
 
   const applyWorkState = useCallback((state: TemporaryWorkState) => {
+    setPrecisionMode(state.precisionMode === 'word' ? 'word' : 'line')
+    setWordZoom([1, 2, 4, 8].includes(state.wordZoom ?? 1) ? state.wordZoom ?? 1 : 1)
     setOutputBaseName(state.outputBaseName || 'shadow-lrc')
     setPasteText(state.pasteText || '')
-    const restoredLines = Array.isArray(state.lines) ? state.lines : []
+    const restoredLines = Array.isArray(state.lines) ? restoreLrcTiming(state.lines.map(normalizeLineWords), state.pasteText || '') : []
     const restoredDuration = Number.isFinite(state.durationMs)
       ? state.durationMs
       : DEFAULT_DURATION_MS
@@ -2119,13 +2263,16 @@ function App() {
       setOutputBaseName(session.outputBaseName)
       setPasteText(session.pasteText)
       const requestedTimedIds = new Set(session.timedIds)
+      const restoredLines = restoreLrcTiming(session.lines.map(normalizeLineWords), session.pasteText || '')
       const restoredTimedIds = retainValidTimedIds(
-        session.lines,
+        restoredLines,
         requestedTimedIds,
         session.durationMs,
       )
       const repairedCount = requestedTimedIds.size - restoredTimedIds.size
-      setLines(session.lines)
+      setLines(restoredLines)
+      setPrecisionMode(session.precisionMode === 'word' ? 'word' : 'line')
+      setWordZoom([1, 2, 4, 8].includes(session.wordZoom ?? 1) ? session.wordZoom ?? 1 : 1)
       setTimedIds(restoredTimedIds)
       setTimelineSelectedIds(new Set())
       setRejectedOverlapIds(new Set())
@@ -2246,7 +2393,7 @@ function App() {
           ? `AI 草稿已生成 · 已拦截 ${rejectedCount} 行异常时间`
           : warnings.length
           ? `AI 草稿已生成 · ${warnings[0]}`
-          : `AI 草稿已生成 ${aligned.length} 行，点击应用草稿`,
+          : `AI 草稿已生成 ${aligned.length} 行，可点击“应用草稿”写入`,
       )
     } catch (error) {
       const message = error instanceof Error ? error.message : 'AI 对齐失败'
@@ -2287,10 +2434,40 @@ function App() {
     setNotice(`已应用 ${alignedIds.size} 行 AI 对齐草稿`)
   }
 
+  const saveWordTimings = useCallback((updates: Array<{ id: string; words: LyricWord[] }>) => {
+    commitPendingHistory()
+    const byId = new Map(updates.map(update => [update.id, update.words]))
+    const next = currentEditSnapshotRef.current.lines.map(line => byId.has(line.id) ? { ...line, words: byId.get(line.id)! } : line)
+    const snapshot = createEditSnapshot(next, timedIds, rejectedOverlapIds)
+    currentEditSnapshotRef.current = snapshot
+    setLines(next)
+    commitHistorySnapshot(snapshot)
+  }, [commitPendingHistory, commitHistorySnapshot, timedIds, rejectedOverlapIds])
+
+  const saveWordTiming = useCallback((id: string, words: LyricWord[]) => saveWordTimings([{ id, words }]), [saveWordTimings])
+
+  const wordLine = lines.find(item => item.id === firstSelectedId) ?? lines[0]
+  const wordWaveform = useMemo(() => {
+    if (!wordLine) return null
+    const start = Math.max(0, wordLine.startMs / Math.max(1, durationMs))
+    const end = Math.min(1, wordLine.endMs / Math.max(1, durationMs))
+    if (waveformMode === 'voice' && vocalSpectrum.length) return <div className="word-real-wave"><SpectrumCanvas columns={vocalSpectrum} viewStartRatio={start} viewEndRatio={end} visibleStartMs={wordLine.startMs} visibleDurationMs={wordLine.endMs - wordLine.startMs} /></div>
+    if (waveformMode === 'mix' && waveform.length) {
+      const channels = waveform.map(channel => channel.slice(Math.floor(start * channel.length), Math.ceil(end * channel.length)))
+      return <div className="word-real-wave"><WaveformCanvas channels={channels} visibleStartMs={wordLine.startMs} visibleDurationMs={wordLine.endMs - wordLine.startMs} /></div>
+    }
+    return <div className="word-wave-empty">{waveformStatus === 'running' ? '正在生成媒体分析…' : waveformStatus === 'error' ? '媒体分析失败，请重新选择媒体' : '载入媒体后显示波形与频谱'}</div>
+  }, [wordLine?.startMs, wordLine?.endMs, waveform, vocalSpectrum, waveformMode, waveformStatus, durationMs])
+  const incompleteWordLines = lines.filter(line => ['partial', 'invalid'].includes(wordTimingStatus(line)))
+  const [exportPreviewMode, setExportPreviewMode] = useState<'line' | 'word'>('line')
+
   const exportFile = (format: 'lrc' | 'srt' | 'ass') => {
     if (validation.errors.length) {
       setNotice(`导出已阻止 · ${validation.errors[0]}`)
       return
+    }
+    if (format === 'ass' && incompleteWordLines.length) {
+      setNotice('请先完成或修正逐字时间，再导出 ASS。'); return
     }
     const baseName = outputBaseName.trim() || 'shadow-lrc'
     const content =
@@ -2302,6 +2479,46 @@ function App() {
     downloadText(`${baseName}.${format}`, content)
     setNotice(`已导出 ${format.toUpperCase()} · ${validation.warnings.length ? '含警告' : '校验通过'}`)
   }
+
+  // Preview only the affected clips; history, validation and persistence run on release.
+  const createTimelinePreview = () => {
+    cancelTimelineDragRef.current?.()
+    commitPendingHistory()
+    const nodes = new Map(
+      Array.from(timelineRef.current?.querySelectorAll<HTMLElement>('.timeline-segment') ?? [])
+        .map((node) => [node.dataset.lineId!, node] as const),
+    )
+    const patches = new Map<string, { startMs: number; endMs: number }>()
+    return {
+      update(id: string, startMs: number, endMs: number) {
+        patches.set(id, { startMs, endMs })
+        const node = nodes.get(id)
+        if (!node) return
+        const start = clamp(timeToViewPercent(startMs), 0, 100)
+        const end = clamp(timeToViewPercent(endMs), 0, 100)
+        node.style.setProperty('--drag-left', `${start}%`)
+        node.style.setProperty('--drag-width', `${Math.max(0, end - start)}%`)
+      },
+      finish(cancelled: boolean) {
+        nodes.forEach((node) => {
+          node.style.removeProperty('--drag-left')
+          node.style.removeProperty('--drag-width')
+        })
+        cancelTimelineDragRef.current = null
+        setGlobalDragCursor(null)
+        if (!cancelled) {
+          flushSync(() => setLines((previous) => previous.map((line) => {
+            const patch = patches.get(line.id)
+            return patch && (patch.startMs !== line.startMs || patch.endMs !== line.endMs)
+              ? { ...line, ...patch } : line
+          })))
+          commitPendingHistory()
+        }
+      },
+    }
+  }
+
+  useEffect(() => () => cancelTimelineDragRef.current?.(), [currentStep])
 
   const beginDrag = (
     event: ReactPointerEvent<HTMLButtonElement>,
@@ -2324,11 +2541,12 @@ function App() {
     if (!track || !line) return
     selectTimelineLines(new Set([id]), id)
     timelineSelectionAnchorRef.current = id
+    const preview = createTimelinePreview()
+    const width = track.clientWidth || 1
     setGlobalDragCursor('ew-resize')
     const originX = event.clientX
     const originBoundary = edge === 'start' ? line.startMs : line.endMs
     const onMove = (moveEvent: PointerEvent) => {
-      const width = track.clientWidth || 1
       const delta = ((moveEvent.clientX - originX) / width) * visibleDurationMs
       const previousTimed = timedLines[timedIndex - 1]?.line
       const nextTimed = timedLines[timedIndex + 1]?.line
@@ -2344,37 +2562,18 @@ function App() {
       const neighborBoundary =
         edge === 'start' ? previousTimed?.endMs : nextTimed?.startMs
       const magneticThreshold = (visibleDurationMs / width) * 8
-      const snappedBoundary =
-        snapEnabled &&
-        neighborBoundary !== undefined &&
-        Math.abs(rawBoundary - neighborBoundary) <= magneticThreshold
-          ? neighborBoundary
-          : snapTime(rawBoundary)
+      const snappedBoundary = snapEnabled ? magneticSnap(rawBoundary, [0], neighborBoundary === undefined ? [] : [neighborBoundary], magneticThreshold, snapMs) : rawBoundary
       const boundary = clamp(
         snappedBoundary,
         Math.max(0, minimum),
         Math.max(Math.max(0, minimum), maximum),
       )
-      setLines((previous) =>
-        previous.map((candidate) =>
-          candidate.id === id
-            ? edge === 'start'
-              ? { ...candidate, startMs: boundary }
-              : { ...candidate, endMs: boundary }
-            : candidate,
-        ),
-      )
+      preview.update(id, edge === 'start' ? boundary : line.startMs, edge === 'end' ? boundary : line.endMs)
     }
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-      window.removeEventListener('pointercancel', onUp)
-      setGlobalDragCursor(null)
-      setNotice('时间区间已更新')
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
-    window.addEventListener('pointercancel', onUp)
+    cancelTimelineDragRef.current = trackPointerDrag(event.pointerId, onMove, (cancelled) => {
+      preview.finish(cancelled)
+      setNotice(cancelled ? '已取消时间调整' : '时间区间已更新')
+    })
   }
 
   const beginSegmentMove = (
@@ -2452,6 +2651,8 @@ function App() {
     })
     if (maximumDelta < minimumDelta) return
 
+    const preview = createTimelinePreview()
+    const width = track.clientWidth || 1
     setGlobalDragCursor('grabbing')
     const originX = event.clientX
     const originStart = line.startMs
@@ -2469,56 +2670,22 @@ function App() {
     let latestDelta = 0
 
     const onMove = (moveEvent: PointerEvent) => {
-      const width = track.clientWidth || 1
       const rawDelta = ((moveEvent.clientX - originX) / width) * visibleDurationMs
       if (Math.abs(moveEvent.clientX - originX) >= 2) moved = true
+      if (!moved) return
       const magneticThreshold = (visibleDurationMs / width) * 8
-      let snappedDelta = snapTime(originStart + rawDelta) - originStart
-      if (snapEnabled && fixedBoundaries.length) {
-        let correction = 0
-        let correctionDistance = Number.POSITIVE_INFINITY
-        ;[groupStart + rawDelta, groupEnd + rawDelta].forEach((movingEdge) => {
-          fixedBoundaries.forEach((boundary) => {
-            const candidateCorrection = boundary - movingEdge
-            const distance = Math.abs(candidateCorrection)
-            if (distance < correctionDistance) {
-              correction = candidateCorrection
-              correctionDistance = distance
-            }
-          })
-        })
-        if (correctionDistance <= magneticThreshold) {
-          snappedDelta = rawDelta + correction
-        }
-      }
+      const snappedDelta = snapEnabled ? magneticSnap(originStart + rawDelta, [groupStart - originStart, groupEnd - originStart], fixedBoundaries, magneticThreshold, snapMs) - originStart : rawDelta
       latestDelta = clamp(snappedDelta, minimumDelta, maximumDelta)
-      setLines((previous) =>
-        previous.map((candidate) => {
-          const origin = origins.get(candidate.id)
-          return origin
-            ? {
-                ...candidate,
-                startMs: origin.startMs + latestDelta,
-                endMs: origin.endMs + latestDelta,
-              }
-            : candidate
-        }),
-      )
+      origins.forEach((origin, movingId) => {
+        preview.update(movingId, origin.startMs + latestDelta, origin.endMs + latestDelta)
+      })
     }
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-      window.removeEventListener('pointercancel', onUp)
-      setGlobalDragCursor(null)
-      if (moved) {
-        setNotice(`${movingIds.size} 个字幕片段位置已更新`)
-      } else {
-        seekTo(originStart)
-      }
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
-    window.addEventListener('pointercancel', onUp)
+    cancelTimelineDragRef.current = trackPointerDrag(event.pointerId, onMove, (cancelled) => {
+      preview.finish(cancelled)
+      if (cancelled) setNotice('已取消移动')
+      else if (moved) setNotice(`${movingIds.size} 个字幕片段位置已更新`)
+      else seekTo(originStart)
+    })
   }
 
   const beginTimelineMarquee = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -2614,51 +2781,21 @@ function App() {
     seekTo(ratio * playbackDurationMs)
   }
 
-  const seekFromPrecisionPointer = (clientX: number) => {
-    const surface = analysisSurfaceRef.current
-    if (!surface) return
-    const rect = surface.getBoundingClientRect()
-    const ratio = clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1)
-    seekTo(visibleStartMs + ratio * visibleDurationMs)
-  }
-
+  const cancelPrecisionScrubRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => cancelPrecisionScrubRef.current?.(), [currentStep, precisionMode])
   const beginPrecisionScrub = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || !analysisSurfaceRef.current) return
     event.preventDefault()
-    scrubWasPlayingRef.current = mediaRef.current
-      ? !mediaRef.current.paused
-      : isPlaying
+    cancelPrecisionScrubRef.current?.()
+    const rect = analysisSurfaceRef.current.getBoundingClientRect()
     setIsScrubbing(true)
     setGlobalDragCursor('ew-resize')
-    seekFromPrecisionPointer(event.clientX)
-
-    const media = mediaRef.current
-    if (mediaUrl && media?.paused) {
-      void media.play()
-        .then(() => setIsPlaying(true))
-        .catch(() => undefined)
-    } else if (!mediaUrl) {
-      setIsPlaying(true)
-    }
-
-    const onMove = (moveEvent: PointerEvent) => {
-      moveEvent.preventDefault()
-      seekFromPrecisionPointer(moveEvent.clientX)
-    }
-    const onUp = (upEvent: PointerEvent) => {
-      seekFromPrecisionPointer(upEvent.clientX)
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-      window.removeEventListener('pointercancel', onUp)
-      setGlobalDragCursor(null)
-      setIsScrubbing(false)
-      if (!scrubWasPlayingRef.current) {
-        mediaRef.current?.pause()
-        setIsPlaying(false)
-      }
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
-    window.addEventListener('pointercancel', onUp)
+    cancelPrecisionScrubRef.current = beginMediaScrub(event, {
+      media: mediaRef.current, playing: isPlaying,
+      position: x => visibleStartMs + clamp((x - rect.left) / Math.max(1, rect.width), 0, 1) * visibleDurationMs,
+      seek: seekTo, onPlaying: setIsPlaying,
+      onFinish: () => { cancelPrecisionScrubRef.current = null; setGlobalDragCursor(null); setIsScrubbing(false) },
+    })
   }
 
   const beginRangeDrag = (
@@ -2699,11 +2836,7 @@ function App() {
     event.preventDefault()
     const rect = (event.currentTarget as HTMLDivElement).getBoundingClientRect()
     const anchor = clamp((event.clientX - rect.left) / Math.max(1, rect.width), 0, 1)
-    const deltaX = Number.isFinite(event.deltaX) ? event.deltaX : 0
-    const deltaY = Number.isFinite(event.deltaY) ? event.deltaY : 0
-    const dominantDelta = Math.abs(deltaX) >= Math.abs(deltaY) ? deltaX : deltaY
-    const deltaScale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? rect.width : 1
-    const normalizedDelta = dominantDelta * deltaScale
+    const normalizedDelta = timelineWheelDelta(event, rect.width)
     if (!normalizedDelta) return
     if (event.altKey || event.ctrlKey || event.metaKey) {
       pendingTimelineWheelRef.current = {
@@ -2746,27 +2879,6 @@ function App() {
       window.cancelAnimationFrame(timelineWheelFrameRef.current)
     }
   }, [])
-
-  const beginPrecisionResize = (event: ReactPointerEvent<HTMLDivElement>) => {
-    event.preventDefault()
-    const layout = precisionLayoutRef.current
-    if (!layout) return
-    setGlobalDragCursor('col-resize')
-    const rect = layout.getBoundingClientRect()
-    const onMove = (moveEvent: PointerEvent) => {
-      const ratio = ((moveEvent.clientX - rect.left) / Math.max(1, rect.width)) * 100
-      setPrecisionSplit(clamp(ratio, 35, 74))
-    }
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-      window.removeEventListener('pointercancel', onUp)
-      setGlobalDragCursor(null)
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
-    window.addEventListener('pointercancel', onUp)
-  }
 
   const beginScrub = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault()
@@ -2814,7 +2926,7 @@ function App() {
     const audio = mediaRef.current
     if (!audio) return
     audio.playbackRate = playbackRate
-  }, [mediaUrl, playbackRate])
+  }, [currentStep, mediaUrl, playbackRate])
 
   useEffect(() => {
     const audio = mediaRef.current
@@ -2851,8 +2963,23 @@ function App() {
         const next = media.currentTime * 1000
         playbackPositionRef.current = next
         paintPlaybackPosition(next)
+        const nextLineId = playbackLineAt(timedLines, next)
+        const changedLine = playbackLineIdRef.current !== nextLineId
+        if (changedLine) {
+          const container = currentStep === 2 ? timingLyricsRef.current
+            : currentStep === 3 ? precisionLyricsRef.current : exportLyricsRef.current
+          const activeClass = currentStep === 2 ? 'is-playback-active' : 'is-active'
+          container?.querySelector(`.${activeClass}`)?.classList.remove(activeClass)
+          if (nextLineId) {
+            const row = currentStep === 2 ? timingRowRefs.current.get(nextLineId)
+              : container?.querySelector(`[data-line-id="${CSS.escape(nextLineId)}"]`)
+            row?.classList.add(activeClass)
+          }
+          playbackLineIdRef.current = nextLineId
+          setPlaybackLineId(nextLineId)
+        }
         const now = performance.now()
-        if (now - playbackStateSyncRef.current >= 80) {
+        if (!(currentStep === 3 && precisionMode === 'word') && (changedLine || now - playbackStateSyncRef.current >= 80)) {
           playbackStateSyncRef.current = now
           setCurrentTimeMs(next)
         }
@@ -2861,7 +2988,7 @@ function App() {
     }
     frame = window.requestAnimationFrame(syncPlaybackClock)
     return () => window.cancelAnimationFrame(frame)
-  }, [currentStep, isPlaying, mediaUrl, paintPlaybackPosition])
+  }, [currentStep, precisionMode, isPlaying, mediaUrl, paintPlaybackPosition, timedLines])
 
   useEffect(() => {
     void refreshRecentSessions()
@@ -2910,7 +3037,7 @@ function App() {
   }, [lyricContextMenu])
 
   useEffect(() => {
-    if (!mediaBlob || !mediaName || (!lines.length && !pasteText.trim())) return
+    if (isPlaying || isScrubbing || wordBusy || !mediaBlob || !mediaName || (!lines.length && !pasteText.trim())) return
     const timer = window.setTimeout(() => {
       void saveRecentSession({
         id: recentSessionIdRef.current,
@@ -2920,7 +3047,7 @@ function App() {
         lines,
         timedIds: [...timedIds],
         selectedId: firstSelectedId,
-        currentTimeMs,
+        currentTimeMs: playbackPositionRef.current,
         durationMs,
         playbackRate,
         mediaName,
@@ -2933,6 +3060,8 @@ function App() {
         globalOffsetMs,
         snapMs,
         snapEnabled,
+        precisionMode,
+        wordZoom,
       })
         .then(refreshRecentSessions)
         .catch(() => setNotice('最近记录未能写入浏览器存储'))
@@ -2940,6 +3069,9 @@ function App() {
     return () => window.clearTimeout(timer)
   }, [
     currentTimeMs,
+    isPlaying,
+    isScrubbing,
+    wordBusy,
     durationMs,
     firstSelectedId,
     globalOffsetMs,
@@ -2958,6 +3090,8 @@ function App() {
     timedIds,
     waveform,
     waveformMode,
+    precisionMode,
+    wordZoom,
   ])
 
   useEffect(() => {
@@ -2972,7 +3106,7 @@ function App() {
     const row =
       currentStep === 2
         ? timingRowRefs.current.get(targetId)
-        : container?.querySelector<HTMLElement>(`[data-line-id="${targetId}"]`)
+          : container?.querySelector<HTMLElement>(`[data-line-id="${CSS.escape(targetId)}"]`)
     if (!container || !row) return
     const frame = window.requestAnimationFrame(() => {
       const containerRect = container.getBoundingClientRect()
@@ -2985,16 +3119,14 @@ function App() {
       const maximumTop = Math.max(0, container.scrollHeight - container.clientHeight)
       container.scrollTo({
         top: clamp(centeredTop, 0, maximumTop),
-        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
-          ? 'auto'
-          : 'smooth',
+        behavior: 'instant',
       })
     })
     return () => window.cancelAnimationFrame(frame)
   }, [currentStep, playbackLineId])
 
   useEffect(() => {
-    if (currentStep !== 3 || !isPlaying) return
+    if (currentStep !== 3 || precisionMode !== 'line' || !isPlaying) return
     const currentRatio = currentTimeMs / Math.max(1, timelineDurationMs)
     const width = viewEndRatio - viewStartRatio
     const leadingBoundary = viewStartRatio + width * 0.12
@@ -3004,6 +3136,7 @@ function App() {
     setVisibleRange(nextStart, nextStart + width)
   }, [
     currentStep,
+    precisionMode,
     currentTimeMs,
     isPlaying,
     setVisibleRange,
@@ -3016,7 +3149,10 @@ function App() {
     if (!isPlaying || mediaUrl) return
     const timer = window.setInterval(() => {
       setCurrentTimeMs((previous) => {
-        const next = previous + 100 * playbackRate
+        const line = currentStep === 3 && precisionMode === 'word' ? lines.find(item => item.id === firstSelectedId) ?? lines[0] : undefined
+        const advanced = previous + 100 * playbackRate
+        const next = line && (advanced < line.startMs || advanced >= line.endMs) ? line.startMs : advanced
+        playbackPositionRef.current = next
         if (next >= timelineDurationMs) {
           setIsPlaying(false)
           return timelineDurationMs
@@ -3025,11 +3161,22 @@ function App() {
       })
     }, 100)
     return () => window.clearInterval(timer)
-  }, [mediaUrl, isPlaying, playbackRate, timelineDurationMs])
+  }, [mediaUrl, isPlaying, playbackRate, timelineDurationMs, currentStep, precisionMode, lines, firstSelectedId])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (isTextEditingTarget(event.target)) return
+      if (event.target instanceof HTMLElement && event.target.closest('[role="separator"], [role="dialog"], [role="menu"]')) return
+      if (event.code === 'Space') {
+        event.preventDefault()
+        event.stopPropagation()
+        if (!event.repeat) togglePlayback()
+        return
+      }
+      if (currentStep === 3 && precisionMode === 'word') {
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); if (!wordBusy) saveTemporaryState() }
+        return
+      }
       if (
         (event.ctrlKey || event.metaKey) &&
         event.key.toLowerCase() === 'z'
@@ -3049,12 +3196,6 @@ function App() {
       }
       if (event.repeat && (event.code === 'Space' || event.key === 'Enter')) {
         event.preventDefault()
-        return
-      }
-      if (event.code === 'Space') {
-        event.preventDefault()
-        event.stopPropagation()
-        togglePlayback()
         return
       }
       if (event.key === 'Enter') {
@@ -3215,6 +3356,8 @@ function App() {
     lines,
     nudgeLines,
     pasteTimelineSelection,
+    precisionMode,
+    wordBusy,
     redoEdit,
     selectedIds,
     saveTemporaryState,
@@ -3255,7 +3398,7 @@ function App() {
     { id: 3, title: '精确编辑' },
     { id: 4, title: '检查导出' },
   ]
-  const renderTransport = (showScrub: boolean) => (
+  const renderTransport = (showScrub: boolean, word = false) => (
     <section className="transport-deck">
       <div className="transport-controls">
         <IconButton label="后退 5 秒" onClick={() => seekBy(-5000)}>
@@ -3268,14 +3411,15 @@ function App() {
           <SkipForward size={18} />
         </IconButton>
         {currentStep === 2 ? (
-          <button
-            className={`transport-ai-align ${recognition.status === 'running' ? 'is-running' : ''}`}
+          <>
+            <AiActionButton
+            running={recognition.status === 'running'}
             aria-busy={recognition.status === 'running'}
             aria-label={
               recognition.status === 'running'
                 ? `AI 对齐：${getAiProgressLabel(recognition.message, recognition.progress)} ${recognition.progress}%`
                 : recognition.status === 'success' && recognition.draft.length
-                  ? '应用 AI 对齐草稿'
+                  ? '重新生成 AI 对齐'
                   : recognition.status === 'error'
                     ? '重试 AI 对齐'
                     : 'AI 对齐'
@@ -3297,13 +3441,7 @@ function App() {
                   ? '点击后重新关联媒体文件'
                   : undefined
             }
-            onClick={() => {
-              if (recognition.status === 'success' && recognition.draft.length) {
-                applyRecognitionDraft()
-              } else {
-                void runRecognition()
-              }
-            }}
+            onClick={() => void runRecognition()}
           >
             {recognition.status === 'running' ? <Activity size={16} /> : <Sparkles size={16} />}
             <span className="transport-ai-copy">
@@ -3330,17 +3468,23 @@ function App() {
                 </>
               ) : (
                 recognition.status === 'success' && recognition.draft.length
-                  ? '应用草稿'
+                  ? '重新生成'
                   : recognition.status === 'error'
                     ? '重试'
                     : 'AI 对齐'
               )}
             </span>
-          </button>
+            </AiActionButton>
+            {recognition.status === 'success' && recognition.draft.length ? (
+              <Button variant="ai" icon={<Check size={15} />} onClick={applyRecognitionDraft}>
+                应用草稿
+              </Button>
+            ) : null}
+          </>
         ) : null}
       </div>
       <div className="transport-clock">
-        <strong ref={transportClockRef}>{formatClock(currentTimeMs)}</strong>
+        <strong ref={node => { if (currentStep !== 3 || precisionMode === (word ? 'word' : 'line')) transportClockRef.current = node }}>{formatClock(currentTimeMs)}</strong>
         <span>/ {formatClock(playbackDurationMs)}</span>
       </div>
       <div className="speed-tabs" role="tablist" aria-label="播放速度">
@@ -3410,6 +3554,13 @@ function App() {
           <button
             role="menuitem"
             tabIndex={lyricContextMenu ? 0 : -1}
+            onClick={() => duplicateLine(visibleLyricContextMenu.lineId)}
+          >
+            复制
+          </button>
+          <button
+            role="menuitem"
+            tabIndex={lyricContextMenu ? 0 : -1}
             disabled={
               !timedIds.has(visibleLyricContextMenu.lineId) &&
               !rejectedOverlapIds.has(visibleLyricContextMenu.lineId)
@@ -3467,14 +3618,14 @@ function App() {
         <div ref={recentAreaRef} className="topbar-actions">
           <IconButton
             label="撤销"
-            disabled={!historyAvailability.undo}
+            disabled={!historyAvailability.undo || wordBusy}
             onClick={undoEdit}
           >
             <Undo2 size={17} />
           </IconButton>
           <IconButton
             label="重做"
-            disabled={!historyAvailability.redo}
+            disabled={!historyAvailability.redo || wordBusy}
             onClick={redoEdit}
           >
             <Redo2 size={17} />
@@ -3491,7 +3642,7 @@ function App() {
           >
             <History size={17} />
           </IconButton>
-          <IconButton label="保存临时状态" onClick={saveTemporaryState}>
+          <IconButton label="保存临时状态" disabled={wordBusy} onClick={saveTemporaryState}>
             <Save size={17} />
           </IconButton>
           <IconButton
@@ -3692,6 +3843,7 @@ function App() {
                         if (node) timingRowRefs.current.set(line.id, node)
                         else timingRowRefs.current.delete(line.id)
                       }}
+                      {...rowDragProps(line, index)}
                       className={`timing-line ${selectedIds.has(line.id) ? 'is-selected' : ''} ${isPlaying && playbackLineId === line.id ? 'is-playback-active' : ''} ${timedIds.has(line.id) && currentTimeMs >= line.startMs ? 'is-passed' : ''} ${conflictIds.has(line.id) ? 'has-conflict' : ''} ${editingLineId === line.id ? 'is-editing' : ''}`}
                       onClick={() => setSelected(line.id)}
                       onDoubleClick={(event) => {
@@ -3768,9 +3920,8 @@ function App() {
           </section>
         ) : null}
 
-        {currentStep === 3 ? (
-          <section className="step-page precision-step">
-            {mediaKind === 'video' ? (
+          <section className="step-page precision-step" hidden={currentStep !== 3}>
+            {currentStep === 3 && mediaKind === 'video' ? (
               <video
                 ref={(node) => { mediaRef.current = node }}
                 className="media-hidden"
@@ -3778,35 +3929,34 @@ function App() {
                 preload="metadata"
               />
             ) : null}
-            <div
-              ref={precisionLayoutRef}
-              className="precision-layout"
-              style={{
-                gridTemplateColumns: `minmax(0, ${precisionSplit}fr) 6px minmax(280px, ${100 - precisionSplit}fr)`,
-              }}
-            >
+            <div className="precision-mode-toolbar">
+              <SegmentedControl label="剪辑模式" value={precisionMode}
+                options={[{ value: 'line', label: '整行' }, { value: 'word', label: '逐字' }]}
+                onChange={(mode) => { mediaRef.current?.pause(); setIsPlaying(false); cancelTimelineDragRef.current?.(); setPrecisionMode(mode); if (mode === 'word' && wordLine) seekTo(wordLine.startMs) }} />
+            </div>
+            <div className="precision-mode-stack">
+            <ModePanel className="precision-mode-panel" active={precisionMode === 'word'}><WordTimingEditor
+              active={currentStep === 3 && precisionMode === 'word' && !settingsOpen && !recentOpen}
+              mediaPath={mediaPath} mediaKey={mediaUrl} onMediaPath={setMediaPath} onRequireModels={() => setSettingsOpen(true)}
+              lines={lines} selectedId={firstSelectedId} timedIds={timedIds} mediaRef={mediaRef} durationMs={playbackDurationMs}
+              mediaReady={!!mediaUrl} currentTimeMs={currentTimeMs} playing={isPlaying} playbackRate={playbackRate}
+              transport={renderTransport(false, true)} waveform={wordWaveform} analysisMode={waveformMode} onAnalysisMode={activateAnalysisMode} onSeek={seekTo} onPlaying={setIsPlaying} onRate={setPlaybackRate}
+              onSelect={(id) => { mediaRef.current?.pause(); setIsPlaying(false); setSelectedIds(new Set([id])); setFocusedLineId(id); const line = lines.find(item => item.id === id); if (line) seekTo(line.startMs) }}
+              onChange={saveWordTiming} onChangeBatch={saveWordTimings} onLineTime={(id, edge, value) => { if (Number.isFinite(value) && value >= 0) updateLine(id, edge === 'start' ? { startMs: value } : { endMs: value }) }}
+              split={precisionSplit} onSplit={setPrecisionSplit}
+              zoom={wordZoom} onZoom={setWordZoom} onBusy={setWordBusy}
+              snap={snapEnabled} snapMs={snapMs} onToggleSnap={toggleSnap} onNotice={setNotice}
+              onUndo={undoEdit} onRedo={redoEdit} canUndo={!!historyAvailability.undo} canRedo={!!historyAvailability.redo}
+            /></ModePanel>
+            <ModePanel className="precision-mode-panel" active={precisionMode === 'line'}><PrecisionWorkspace split={precisionSplit} onSplit={setPrecisionSplit}>
               <div className="precision-main">
                 {renderTransport(false)}
                 <section className="waveform-panel">
                   <div className="waveform-toolbar">
                     <div><Waves size={17} /><span>媒体波形</span></div>
                     <div className="waveform-toolbar-actions">
-                      <button
-                        type="button"
-                        className="timeline-snap-toggle"
-                        role="switch"
-                        aria-checked={snapEnabled}
-                        title={snapEnabled ? `关闭 ${snapMs} ms 时间线吸附` : '开启时间线吸附'}
-                        onClick={toggleSnap}
-                      >
-                        <Magnet size={14} />
-                        <span>吸附</span>
-                        <span className="toggle-track" aria-hidden="true" />
-                      </button>
-                      <div className="segmented-control">
-                        <button className={waveformMode === 'mix' ? 'is-active' : ''} onClick={() => void activateAnalysisMode('mix')}>原始波形</button>
-                        <button className={waveformMode === 'voice' ? 'is-active' : ''} onClick={() => void activateAnalysisMode('voice')}>人声频谱图</button>
-                      </div>
+                      <TimelineSnapToggle checked={snapEnabled} onToggle={toggleSnap} interval={snapMs} />
+                      <SegmentedControl label="媒体显示" value={waveformMode} options={[{ value: 'mix', label: '原始波形' }, { value: 'voice', label: '人声频谱图' }]} onChange={activateAnalysisMode} />
                     </div>
                   </div>
                   <div
@@ -3832,33 +3982,7 @@ function App() {
                       ) : null}
                       </div>
                       <section className="timeline-panel precision-timeline">
-                      <div className="timeline-range-navigator">
-                        <div className="range-time-labels">
-                          <span>{formatShortTime(visibleStartMs)}</span>
-                          <span>{formatShortTime(visibleEndMs)}</span>
-                        </div>
-                        <div className="range-track">
-                          <div
-                            className="range-selection"
-                            style={{
-                              left: `${viewStartRatio * 100}%`,
-                              width: `${visibleRangeRatio * 100}%`,
-                            }}
-                            onPointerDown={(event) => beginRangeDrag(event, 'pan')}
-                          >
-                            <button
-                              className="range-edge is-start"
-                              onPointerDown={(event) => beginRangeDrag(event, 'start')}
-                              aria-label="调整显示范围起点"
-                            />
-                            <button
-                              className="range-edge is-end"
-                              onPointerDown={(event) => beginRangeDrag(event, 'end')}
-                              aria-label="调整显示范围终点"
-                            />
-                          </div>
-                        </div>
-                      </div>
+                      <TimelineRangeNavigator startLabel={formatShortTime(visibleStartMs)} endLabel={formatShortTime(visibleEndMs)} start={viewStartRatio} span={visibleRangeRatio} onDrag={beginRangeDrag} />
                       <div
                         ref={timelineRef}
                         className="timeline-track"
@@ -3919,19 +4043,19 @@ function App() {
                             )
                           })}
                           {!timedLines.length ? <div className="timeline-empty">尚无时间码</div> : null}
+                          {timelineMarquee ? (
+                            <div
+                              className="timeline-marquee"
+                              style={{
+                                left: timelineMarquee.left,
+                                top: timelineMarquee.top,
+                                width: timelineMarquee.width,
+                                height: timelineMarquee.height,
+                              }}
+                              aria-hidden="true"
+                            />
+                          ) : null}
                         </div>
-                        {timelineMarquee ? (
-                          <div
-                            className="timeline-marquee"
-                            style={{
-                              left: timelineMarquee.left,
-                              top: timelineMarquee.top,
-                              width: timelineMarquee.width,
-                              height: timelineMarquee.height,
-                            }}
-                            aria-hidden="true"
-                          />
-                        ) : null}
                       </div>
                       </section>
                       <div
@@ -3950,20 +4074,11 @@ function App() {
                   </div>
                 </section>
               </div>
-              <div
-                className="precision-divider"
-                onPointerDown={beginPrecisionResize}
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="调整时间线与歌词列表宽度"
-              />
               <section className="lyrics-panel precision-lyrics">
-                <div className="lyrics-toolbar">
-                  <span className="count-badge">{lines.length}</span>
-                </div>
+                <LyricProgressHeading total={lines.length} completed={lines.filter(line => timedIds.has(line.id) && !conflictIds.has(line.id)).length} />
                 <div ref={precisionLyricsRef} className="lyric-list">
                   {lines.map((line, index) => (
-                    <LyricRow
+                    <MemoLyricRow
                       key={line.id}
                       line={line}
                       index={index}
@@ -3979,15 +4094,7 @@ function App() {
                         setEditingLineId(line.id)
                       }}
                       onFinishEdit={() => setEditingLineId(null)}
-                      onDragStart={(event) => {
-                        if (timedIds.has(line.id) && !conflictIds.has(line.id)) {
-                          event.preventDefault()
-                          return
-                        }
-                        event.dataTransfer.effectAllowed = 'copy'
-                        event.dataTransfer.setData('application/x-shadow-lrc-line', line.id)
-                        event.dataTransfer.setData('text/plain', line.text)
-                      }}
+                      dragProps={rowDragProps(line, index)}
                       onContextMenu={(event) => {
                         event.preventDefault()
                         setFocusedLineId(line.id)
@@ -4001,9 +4108,9 @@ function App() {
                   ))}
                 </div>
               </section>
+            </PrecisionWorkspace></ModePanel>
             </div>
           </section>
-        ) : null}
 
         {currentStep === 4 ? (
           <section className="step-page export-step">
@@ -4017,7 +4124,8 @@ function App() {
             ) : null}
             <div className="export-workspace">
               {renderTransport(true)}
-              <div ref={exportLyricsRef} className="export-lyrics-preview">
+              <SegmentedControl label="歌词预览模式" value={exportPreviewMode} options={[{ value: 'line', label: '整行' }, { value: 'word', label: '逐字' }]} onChange={setExportPreviewMode} />
+              <div ref={exportLyricsRef} className="export-lyrics-preview" data-preview-mode={exportPreviewMode}>
                 {lines.map((line) => {
                   const timed = timedIds.has(line.id) && !conflictIds.has(line.id)
                   const active = playbackLineId === line.id
@@ -4029,7 +4137,7 @@ function App() {
                       disabled={!timed}
                       onClick={() => seekTo(line.startMs)}
                     >
-                      {line.text || '空行'}
+                      {exportPreviewMode === 'word' && ['complete', 'review'].includes(wordTimingStatus(line)) ? <KaraokePreview line={line} timeMs={clamp(currentTimeMs, line.startMs, line.endMs)} playing={isPlaying && active} rate={playbackRate} mediaRef={mediaRef} /> : line.text || '空行'}
                     </button>
                   )
                 })}
@@ -4045,7 +4153,7 @@ function App() {
                   <span>SRT</span>
                   <Download size={18} />
                 </button>
-                <button onClick={() => exportFile('ass')} disabled={Boolean(validation.errors.length)}>
+                <button onClick={() => exportFile('ass')} disabled={Boolean(validation.errors.length) || (!!incompleteWordLines.length)}>
                   <WandSparkles size={18} />
                   <span>ASS</span>
                   <Download size={18} />

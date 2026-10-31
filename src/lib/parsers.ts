@@ -59,7 +59,13 @@ export const parseLrc = (text: string): LyricLine[] => {
     }
   }
 
-  return lines.sort((a, b) => a.startMs - b.startMs)
+  lines.sort((a, b) => a.startMs - b.startMs)
+  let nextStart: number | undefined
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (i < lines.length - 1 && lines[i + 1].startMs > lines[i].startMs) nextStart = lines[i + 1].startMs
+    lines[i].endMs = nextStart ?? lines[i].startMs + 2600
+  }
+  return lines
 }
 
 export const parseSrt = (text: string): LyricLine[] => {
@@ -116,4 +122,17 @@ export const parseImportedFile = (filename: string, text: string): LyricLine[] =
   if (extension === 'srt') return parseLyricsText(text, 'srt')
   if (extension === 'ass' || extension === 'ssa') return parseLyricsText(text, 'ass')
   return parseLyricsText(text)
+}
+
+// Old LRC projects stored the placeholder duration instead of the next timestamp.
+// Only repair the untouched timing signature; preserve explicit edits and word timing.
+export const restoreLrcTiming = (lines: LyricLine[], originalText: string): LyricLine[] => {
+  if (!lines.length || detectLyricsTextFormat(originalText) !== 'lrc') return lines
+  const original = parseLrc(originalText)
+  if (original.length !== lines.length || !lines.every((line, index) =>
+    line.source === 'imported' && line.text === original[index].text &&
+    line.startMs === original[index].startMs && line.endMs === line.startMs + 2600 &&
+    !line.words?.some(word => word.endMs !== null && word.endMs > original[index].endMs - line.startMs),
+  )) return lines
+  return lines.map((line, index) => ({ ...line, endMs: original[index].endMs }))
 }

@@ -25,6 +25,9 @@ contextBridge.exposeInMainWorld('shadowtickDesktop', {
   alignLyrics(request) {
     return ipcRenderer.invoke('ai:align-lyrics', request)
   },
+  cancelAlignment(requestId) {
+    return ipcRenderer.invoke('ai:cancel-alignment', requestId)
+  },
   onModelProgress(listener) {
     const handler = (_event, progress) => listener(progress)
     ipcRenderer.on('ai:model-progress', handler)

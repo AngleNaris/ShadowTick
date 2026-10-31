@@ -1,9 +1,38 @@
 import assert from 'node:assert/strict'
+import { build } from 'esbuild'
 import {
   findTimingConflictIds,
   isValidTimingRange,
   retainValidTimedIds,
 } from '../src/lib/time.ts'
+
+const parserBundle = await build({ entryPoints: ['src/lib/parsers.ts'], bundle: true, write: false, format: 'esm', platform: 'node' })
+const { parseLrc, parseImportedFile, parseLyricsText, restoreLrcTiming } = await import(`data:text/javascript;base64,${Buffer.from(parserBundle.outputFiles[0].text).toString('base64')}`)
+const denseLrc = '[01:07.85]有些房间从没有署名\n[01:09.44]有些记忆只留下外形\n[01:11.16]你把沉默逐句译清\n[01:12.62]以为真相总会有回应'
+for (const parsed of [parseLrc(denseLrc), parseImportedFile('song.lrc',denseLrc),parseLyricsText(denseLrc)]) {
+  assert.deepEqual([...findTimingConflictIds(parsed,new Set(parsed.map(l=>l.id)))],[])
+  assert.equal(parsed[0].endMs,parsed[1].startMs)
+}
+const reportedLrc = '[01:14.25]可人不是待读取的指令\n[01:15.72]也不是供你校准的模型\n[01:17.62]它把我的名字写进终端\n[01:19.94]别替它补完'
+for (const parsed of [parseImportedFile('reported.lrc', reportedLrc), parseLyricsText(reportedLrc)]) {
+  const validIds = retainValidTimedIds(parsed, new Set(parsed.map(line => line.id)))
+  assert.equal(findTimingConflictIds(parsed, validIds).size, 0)
+  assert.deepEqual(parsed.slice(0, -1).map(line => line.endMs), parsed.slice(1).map(line => line.startMs))
+}
+const simultaneous = parseLrc('[00:01.00]a\n[00:01.00]b\n[00:02.00]c')
+const legacy = parseLrc(reportedLrc).map(line => ({ ...line, endMs: line.startMs + 2600 }))
+assert.ok(findTimingConflictIds(legacy, new Set(legacy.map(line => line.id))).size > 0)
+const restored = restoreLrcTiming(legacy, reportedLrc)
+assert.equal(findTimingConflictIds(restored, new Set(restored.map(line => line.id))).size, 0)
+assert.deepEqual(restored.map(line => line.id), legacy.map(line => line.id))
+assert.equal(restoreLrcTiming(restored, reportedLrc), restored)
+const edited = legacy.map((line, index) => index ? line : { ...line, endMs: line.startMs + 1000 })
+assert.equal(restoreLrcTiming(edited, reportedLrc), edited)
+assert.equal(restoreLrcTiming(legacy, 'plain lyrics'), legacy)
+assert.equal(simultaneous[0].endMs,2000)
+assert.equal(findTimingConflictIds(simultaneous,new Set(simultaneous.map(l=>l.id))).size,1)
+const repeated = parseLrc('[00:03.00][00:01.00]repeat\n[00:02.00]\n[00:04.00]end')
+assert.deepEqual(repeated.map(l=>[l.startMs,l.endMs]),[[1000,2000],[2000,3000],[3000,4000],[4000,6600]])
 
 const lines = [
   { id: '15', startMs: 60_480 },

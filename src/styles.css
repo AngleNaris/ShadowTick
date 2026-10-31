@@ -1999,11 +1999,9 @@ html[data-step-direction="backward"]::view-transition-new(wizard-page) {
 .lyrics-text-editor {
   display: grid;
   grid-template-columns: 48px minmax(0, 1fr);
-  flex: 0 0 300px;
+  flex: 1 1 0;
   width: 100%;
-  height: 300px;
-  max-height: 300px;
-  min-height: 300px;
+  min-height: 0;
   border: 1px solid var(--border);
   overflow: hidden;
   background: var(--chrome);
@@ -2725,6 +2723,7 @@ html[data-step-direction="backward"]::view-transition-new(wizard-page) {
 
 .timeline-snap-toggle {
   display: inline-flex;
+  font-size: 16px;
   min-height: 30px;
   align-items: center;
   gap: 7px;
@@ -2973,11 +2972,19 @@ html[data-step-direction="backward"]::view-transition-new(wizard-page) {
   border: 0;
 }
 
-.precision-lyrics .lyrics-toolbar {
+.lyric-progress-heading {
+  display: flex;
   align-items: center;
-  min-height: 58px;
-  padding: 8px 10px;
+  justify-content: space-between;
+  flex: 0 0 48px;
+  height: 48px;
+  min-width: 0;
+  gap: var(--space-2);
+  padding: 0 var(--space-3);
+  border-bottom: 1px solid var(--border);
 }
+.lyric-progress-heading h3 { margin: 0; font-size: 12px; font-weight: 500; }
+.lyric-progress-heading > span { color: var(--muted); font-size: 10px; white-space: nowrap; }
 
 .precision-lyrics .toolbar-actions {
   gap: 4px;
@@ -3144,17 +3151,13 @@ html[data-step-direction="backward"]::view-transition-new(wizard-page) {
 
 .timeline-marquee {
   position: absolute;
-  z-index: 7;
-  border: 1px solid color-mix(in srgb, var(--accent-muted) 72%, transparent);
-  background: color-mix(in srgb, var(--accent-muted) 12%, transparent);
+  z-index: 8;
+  box-sizing: border-box;
+  min-width: 2px;
+  min-height: 2px;
+  border: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
   pointer-events: none;
-  animation: marquee-enter var(--motion-fast) var(--ease) both;
-}
-
-@keyframes marquee-enter {
-  from {
-    opacity: 0;
-  }
 }
 
 .timeline-segment:active {
@@ -3306,7 +3309,7 @@ html[data-step-direction="backward"]::view-transition-new(wizard-page) {
 
 .export-workspace {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) 64px;
+  grid-template-rows: auto auto minmax(0, 1fr) 64px;
   height: var(--workspace-height);
   min-height: 0;
   border: 1px solid var(--border);
@@ -3368,13 +3371,13 @@ html[data-step-direction="backward"]::view-transition-new(wizard-page) {
     text-shadow 180ms var(--ease);
 }
 
-.export-lyrics-preview button:hover:not(:disabled),
-.export-lyrics-preview button.is-passed {
+.export-lyrics-preview:not([data-preview-mode="word"]) button:hover:not(:disabled),
+.export-lyrics-preview:not([data-preview-mode="word"]) button.is-passed {
   color: var(--text);
   opacity: 0.56;
 }
 
-.export-lyrics-preview button.is-active {
+.export-lyrics-preview:not([data-preview-mode="word"]) button.is-active {
   color: var(--accent-ink);
   font-size: 25px;
   opacity: 1;
@@ -3386,6 +3389,24 @@ html[data-step-direction="backward"]::view-transition-new(wizard-page) {
 
 .export-lyrics-preview button:disabled {
   cursor: default;
+}
+
+.export-lyrics-preview[data-preview-mode="word"] button {
+  color: var(--muted);
+  opacity: 1;
+  transition: none;
+}
+
+/* Playback feedback follows the media clock, without decorative interpolation. */
+.precision-lyrics .lyric-row,
+.precision-lyrics .row-index,
+.precision-lyrics .lyric-text,
+.timing-lyrics-list .timing-line,
+.timing-lyrics-list .timing-line span,
+.timing-lyrics-list .timing-line time,
+.timing-lyrics-list .timing-line strong,
+.export-lyrics-preview button {
+  transition: none;
 }
 
 .export-actions {
@@ -4229,3 +4250,35 @@ html[data-step-direction="backward"]::view-transition-new(wizard-page) {
     animation-duration: 1ms;
   }
 }
+
+/* Drag preview overrides React's settled geometry without rendering the lyric list. */
+.timeline-segment[style*="--drag-left"] {
+  left: var(--drag-left) !important;
+  width: var(--drag-width) !important;
+}
+.lyric-row[data-drop-position="before"], .timing-line[data-drop-position="before"] {
+  box-shadow: inset 0 2px var(--accent);
+}
+.lyric-row[data-drop-position="after"], .timing-line[data-drop-position="after"] {
+  box-shadow: inset 0 -2px var(--accent);
+}
+.lyric-row[draggable="true"], .timing-line[draggable="true"] { cursor: grab; }
+
+.btn.control-touch { min-height: 44px; min-width: 44px; }
+.icon-btn.control-touch { width: 44px; height: 44px; flex-shrink: 0; }
+
+@media (max-width: 440px) { .topbar .brand-name { display: none; } }
+
+.timeline-snap-toggle > span { font-size: 12px; font-weight: 650; }
+
+.export-workspace > .ui-segments { display: grid; grid-template-columns: 1fr 1fr; width: 100%; border-bottom: 1px solid var(--border); }
+
+@media (min-width: 1101px) {
+  .wizard-main { display: flex; flex-direction: column; overflow: hidden; }
+  .step-page { --workspace-height: 100%; flex: 1; }
+  .page-navigation { flex: 0 0 auto; }
+  .precision-step { display: flex; flex-direction: column; }
+  .precision-step > .precision-mode-toolbar { flex: 0 0 auto; }
+}
+
+.transport-ai-align.is-compact { height: 32px; min-height: 32px; width: 132px; margin-left: 0; padding: 0 8px; justify-content: center; flex-shrink: 0; }

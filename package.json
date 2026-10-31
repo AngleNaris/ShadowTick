@@ -1,6 +1,6 @@
 {
   "name": "shadowtick",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "main": "desktop/main.cjs",
@@ -8,6 +8,8 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "test:media-analysis": "node --experimental-strip-types scripts/check-media-analysis.mjs",
+    "test:word-ai-bridge": "node scripts/check-word-ai-bridge.cjs",
+    "test:word-timing": "node --experimental-strip-types scripts/check-word-timing.mjs",
     "test:timing-conflicts": "node --experimental-strip-types scripts/check-timing-conflicts.mjs",
     "test:desktop-update": "node scripts/check-desktop-update.cjs",
     "preview": "vite preview",

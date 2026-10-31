@@ -554,6 +554,9 @@ def _transcription_context(lines: list[dict]) -> tuple[str | None, str | None]:
 
 
 def align_request(request: dict, emit: Emitter) -> dict:
+    if request.get("mode") == "word":
+        from .word_alignment import align_word_request
+        return align_word_request(request, emit)
     request_id = str(request.get("requestId", ""))
     media_path = Path(str(request.get("mediaPath", ""))).expanduser()
     lines = request.get("lines")

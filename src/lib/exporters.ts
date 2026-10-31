@@ -1,5 +1,6 @@
 import type { ExportValidation, LyricLine } from '../types'
 import { formatAssTime, formatLrcTime, formatSrtTime } from './time'
+import { wordTimingStatus } from './wordTiming'
 
 const effectiveEnd = (lines: LyricLine[], index: number) => {
   const line = lines[index]
@@ -48,32 +49,32 @@ export const buildSrt = (lines: LyricLine[], offsetMs: number) =>
     .join('\n\n')
 
 const escapeAssText = (text: string) =>
-  text.replace(/\\/g, '\\\\').replace(/\{/g, '\\{').replace(/\}/g, '\\}')
+  text.replace(/\\/g, '\\\\').replace(/\{/g, '\\{').replace(/\}/g, '\\}').replace(/\r?\n/g, '\\N')
 
-const buildKaraokeText = (text: string, durationMs: number) => {
-  const characters = Array.from(text)
-  if (!characters.length) return ''
-  const totalCentiseconds = Math.max(1, Math.round(durationMs / 10))
-  const base = Math.floor(totalCentiseconds / characters.length)
-  let remainder = totalCentiseconds - base * characters.length
-  return characters
-    .map((character) => {
-      const centiseconds = base + (remainder > 0 ? 1 : 0)
-      remainder -= remainder > 0 ? 1 : 0
-      return `{\\k${centiseconds}}${escapeAssText(character)}`
-    })
-    .join('')
+const buildKaraokeText = (line: LyricLine, offsetMs: number) => {
+  if (!['complete', 'review'].includes(wordTimingStatus(line))) return escapeAssText(line.text)
+  const origin = line.startMs + offsetMs
+  let cursor = Math.max(0, Math.round(origin / 10))
+  return line.words!.map(word => {
+    const start = Math.max(cursor, Math.round((origin + word.startMs!) / 10))
+    const end = Math.max(start, Math.round((origin + word.endMs!) / 10))
+    const gap = start > cursor ? `{\\k${start - cursor}}` : ''
+    cursor = end
+    return `${gap}{\\kf${end - start}}${escapeAssText(word.text)}`
+  }).join('')
 }
 
-export const buildAss = (lines: LyricLine[], offsetMs: number) => {
+export const buildAss = (lines: LyricLine[], offsetMs: number, allowIncompleteFallback = false) => {
+  if (!allowIncompleteFallback && lines.some(line => ['partial', 'invalid'].includes(wordTimingStatus(line)))) {
+    throw new Error('逐字时间未完成或无效，请先修正或明确选择整行回退。')
+  }
   const events = lines
     .map((line, index) => {
-      const start = Math.max(0, line.startMs + offsetMs)
-      const end = Math.max(start + 100, effectiveEnd(lines, index) + offsetMs)
-      const duration = end - start
+      const start = Math.max(0, Math.round((line.startMs + offsetMs) / 10) * 10)
+      const end = Math.max(start + 10, Math.round((effectiveEnd(lines, index) + offsetMs) / 10) * 10)
       return `Dialogue: 0,${formatAssTime(start)},${formatAssTime(end)},Karaoke,,0,0,0,,${buildKaraokeText(
-        line.text,
-        duration,
+        line,
+        offsetMs,
       )}`
     })
     .join('\n')

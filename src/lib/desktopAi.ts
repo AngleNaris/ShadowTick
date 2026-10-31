@@ -1,6 +1,9 @@
 export interface DesktopAiLine {
   id: string
   text: string
+  startMs?: number
+  endMs?: number
+  units?: Array<{ id: string; text: string }>
 }
 
 export interface DesktopAiAlignment {
@@ -11,6 +14,7 @@ export interface DesktopAiAlignment {
 }
 
 export interface DesktopAiRequest {
+  mode?: 'word'
   requestId: string
   mediaPath: string
   durationMs: number
@@ -18,6 +22,9 @@ export interface DesktopAiRequest {
 }
 
 export interface DesktopAiResult {
+  results?: Array<{ id: string; words: import('../types').LyricWord[] }>
+  failures?: Array<{ id: string; error: string }>
+  words?: import('../types').LyricWord[]
   aligned: DesktopAiAlignment[]
   backend: string
   language?: 'zh' | 'en' | 'ja' | 'ko' | 'auto'
@@ -25,6 +32,7 @@ export interface DesktopAiResult {
 }
 
 export interface DesktopAiProgress {
+  wordResult?: { id: string; words: import('../types').LyricWord[] }
   requestId: string
   progress: number
   message: string
@@ -73,6 +81,7 @@ interface ShadowtickDesktopBridge {
   getModelStatus: () => Promise<DesktopModelStatus>
   downloadModels: (ids: string[]) => Promise<DesktopModelStatus>
   alignLyrics: (request: DesktopAiRequest) => Promise<DesktopAiResult>
+  cancelAlignment: (requestId: string) => Promise<void>
   onModelProgress: (listener: (progress: DesktopModelProgress) => void) => () => void
   onAiProgress: (listener: (progress: DesktopAiProgress) => void) => () => void
 }

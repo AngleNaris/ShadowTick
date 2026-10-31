@@ -12,6 +12,7 @@ const {
 
 const projectRoot = path.resolve(__dirname, '..')
 const activeSidecars = new Set()
+const alignmentRequests = new Map()
 const DEFAULT_AI_TIMEOUT_MS = 4 * 60 * 60 * 1000
 const DEFAULT_AI_STALL_TIMEOUT_MS = 45 * 60 * 1000
 const MAX_WINDOW_HEIGHT = 735
@@ -167,6 +168,10 @@ function validateAiRequest(request) {
   if (!Array.isArray(request.lines) || request.lines.length === 0 || request.lines.length > 20_000) {
     throw new Error('Lyric lines are invalid')
   }
+  if (!Number.isFinite(request.durationMs) || request.durationMs <= 0 ||
+    new Set(request.lines.map(line => line?.id)).size !== request.lines.length) {
+    throw new Error('AI duration or lyric IDs are invalid')
+  }
   for (const line of request.lines) {
     if (
       !line ||
@@ -175,6 +180,18 @@ function validateAiRequest(request) {
       line.text.length > 20_000
     ) {
       throw new Error('A lyric line is invalid')
+    }
+  }
+  if (request.mode !== undefined && request.mode !== 'word') throw new Error('AI mode is invalid')
+  if (request.mode === 'word') {
+    for (const line of request.lines) {
+      if (![line.startMs, line.endMs, request.durationMs].every(Number.isFinite) ||
+        line.startMs < 0 || line.endMs <= line.startMs || line.endMs > request.durationMs || line.endMs - line.startMs > 120000 ||
+        !Array.isArray(line.units) || !line.units.length || line.units.length > 500 ||
+        line.units.some(unit => !unit || typeof unit.id !== 'string' || typeof unit.text !== 'string' || !unit.text) ||
+        new Set(line.units.map(unit => unit.id)).size !== line.units.length || line.units.map(unit => unit.text).join('') !== line.text) {
+        throw new Error('逐字单元或行区间无效')
+      }
     }
   }
 }
@@ -245,10 +262,11 @@ function formatModelBytes(bytes) {
   return `${Math.max(0, Math.round(bytes / 1024))} KB`
 }
 
-async function hashFile(file, onProgress) {
+async function hashFile(file, onProgress, signal) {
+  signal?.throwIfAborted()
   return await new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha256')
-    const input = fs.createReadStream(file)
+    const input = fs.createReadStream(file, { signal })
     let bytesRead = 0
     input.on('error', reject)
     input.on('data', (chunk) => {
@@ -260,7 +278,8 @@ async function hashFile(file, onProgress) {
   })
 }
 
-async function verifyModelPackage(resources, modelPackage, onProgress) {
+async function verifyModelPackage(resources, modelPackage, onProgress, signal) {
+  signal?.throwIfAborted()
   const inspection = inspectModelPackage(resources, modelPackage)
   const cacheKey = `${resources.modelRoot}:${modelPackage.id}`
   if (
@@ -278,6 +297,7 @@ async function verifyModelPackage(resources, modelPackage, onProgress) {
   const totalBytes = entriesToHash.reduce((total, entry) => total + entry.size, 0)
   let completedBytes = 0
   for (const entry of entriesToHash) {
+    signal?.throwIfAborted()
     const file = path.join(resources.modelRoot, entry.relativePath)
     let lastReportedAt = 0
     try {
@@ -286,9 +306,10 @@ async function verifyModelPackage(resources, modelPackage, onProgress) {
         if (now - lastReportedAt < 150 && fileBytes < entry.size) return
         lastReportedAt = now
         onProgress?.(completedBytes + fileBytes, totalBytes, entry)
-      })
+      }, signal)
       if (actualHash !== entry.sha256) invalid.push(entry)
     } catch {
+      signal?.throwIfAborted()
       invalid.push(entry)
     }
     completedBytes += entry.size
@@ -563,18 +584,19 @@ async function checkForGithubUpdate() {
   }
 }
 
-async function ensureAiModelResources(webContents, requestId) {
+async function ensureAiModelResources(webContents, requestId, wordMode = false, signal) {
   const resources = resolveAiModelResources()
-  const requiredPackages = AI_MODEL_PACKAGES.filter(({ required }) => required)
+  const requiredPackages = AI_MODEL_PACKAGES.filter(({ required, id }) => required && (!wordMode || id === 'separator'))
   const missing = []
   let usedCacheOnly = true
   sendAiProgress(webContents, requestId, 1, '正在校验用户模型目录')
   for (const [index, modelPackage] of requiredPackages.entries()) {
+    signal?.throwIfAborted()
     const verification = await verifyModelPackage(resources, modelPackage, (checked, total, entry) => {
       usedCacheOnly = false
       const ratio = total ? checked / total : 1
       sendAiProgress(webContents, requestId, 1 + Math.round(((index + ratio) / requiredPackages.length) * 9), `正在校验 ${modelPackage.name} · ${path.basename(entry.relativePath)}`)
-    })
+    }, signal)
     if (verification.invalid.length) missing.push(modelPackage.name)
   }
   if (missing.length) {
@@ -635,7 +657,7 @@ function resolveSidecarCommand() {
   }
 }
 
-async function runAiSidecar(request, webContents) {
+async function runAiSidecar(request, webContents, signal) {
   validateAiRequest(request)
   const sidecar = resolveSidecarCommand()
   const logPath = getAiLogPath()
@@ -646,7 +668,8 @@ async function runAiSidecar(request, webContents) {
     resources: aiModels,
     progressFloor,
     sofaModels,
-  } = await ensureAiModelResources(webContents, request.requestId)
+  } = await ensureAiModelResources(webContents, request.requestId, request.mode === 'word', signal)
+  signal?.throwIfAborted()
 
   const sofaEnvironment = {}
   for (const language of ['zh', 'en', 'ja', 'ko']) {
@@ -759,6 +782,8 @@ async function runAiSidecar(request, webContents) {
     )
     resetStallTimeout()
     const stopOnDestroyed = () => stopSidecar(child)
+    const cancel = () => rejectForTimeout('AI 对齐已取消')
+    signal?.addEventListener('abort', cancel, { once: true })
     webContents.once('destroyed', stopOnDestroyed)
 
     child.stderr.on('data', (chunk) => {
@@ -807,6 +832,15 @@ async function runAiSidecar(request, webContents) {
         sendProgress()
         return
       }
+      if (message.type === 'word-result' && request.mode === 'word') {
+        webContents.send('ai:progress', {
+          requestId: request.requestId,
+          progress: displayedProgress,
+          message: '本行逐字结果已生成',
+          wordResult: { id: message.id, words: message.words },
+        })
+        return
+      }
       if (message.type === 'result') {
         settled = true
         stopProgress()
@@ -814,6 +848,9 @@ async function runAiSidecar(request, webContents) {
         clearTimeout(stallTimeout)
         resolve({
           aligned: message.aligned,
+          words: message.words,
+          results: message.results,
+          failures: message.failures,
           backend: message.backend,
           language: message.language,
           warnings: message.warnings || [],
@@ -846,17 +883,18 @@ async function runAiSidecar(request, webContents) {
         reject(new Error(`${error.message}（诊断日志：${logPath}）`))
       }
     })
-    child.on('close', (code, signal) => {
+    child.on('close', (code, exitSignal) => {
       stopProgress()
       clearTimeout(timeout)
       clearTimeout(stallTimeout)
       activeSidecars.delete(child)
       webContents.removeListener('destroyed', stopOnDestroyed)
+      signal?.removeEventListener('abort', cancel)
       output.close()
       appendAiLog('sidecar-close', {
         requestId: request.requestId,
         code,
-        signal,
+        signal: exitSignal,
         settled,
         stderr: stderr.trim().slice(-4000),
       })
@@ -944,9 +982,15 @@ app.whenReady().then(() => {
     return result.canceled ? '' : result.filePaths[0] || ''
   })
   ipcMain.handle('ai:align-lyrics', async (event, request) => {
+    validateAiRequest(request)
+    const key = `${event.sender.id}:${request.requestId}`
+    if ([...alignmentRequests.keys()].some(id => id.startsWith(`${event.sender.id}:`))) throw new Error('已有 AI 对齐正在运行，请等待完成或取消')
+    const controller = new AbortController()
+    alignmentRequests.set(key, controller)
     try {
-      return await runAiSidecar(request, event.sender)
+      return await runAiSidecar(request, event.sender, controller.signal)
     } catch (error) {
+      if (request.mode === 'word' || controller.signal.aborted) throw error
       const message = error instanceof Error ? error.message : String(error)
       const owner = BrowserWindow.fromWebContents(event.sender)
       const options = {
@@ -960,7 +1004,12 @@ app.whenReady().then(() => {
       if (owner) await dialog.showMessageBox(owner, options)
       else await dialog.showMessageBox(options)
       throw error
+    } finally {
+      alignmentRequests.delete(key)
     }
+  })
+  ipcMain.handle('ai:cancel-alignment', (event, requestId) => {
+    alignmentRequests.get(`${event.sender.id}:${requestId}`)?.abort()
   })
   createWindow()
   app.on('activate', () => {

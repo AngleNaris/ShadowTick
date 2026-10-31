@@ -67,6 +67,7 @@ def find_trusted_anchors(
 ) -> list[dict]:
     """Find high-confidence lyric matches without forcing unmatched lines."""
     usable_words = [word for word in words if normalize_text(word.text)]
+    normalized_words = [normalize_text(word.text) for word in usable_words]
     if not usable_words:
         return []
 
@@ -87,7 +88,7 @@ def find_trusted_anchors(
                 min(len(usable_words), start_index + 36) + 1,
             ):
                 word = usable_words[end_index - 1]
-                candidate_text += normalize_text(word.text)
+                candidate_text += normalized_words[end_index - 1]
                 probabilities.append(max(0.0, min(1.0, word.probability)))
                 if len(candidate_text) < minimum_length:
                     continue
@@ -131,36 +132,91 @@ def find_trusted_anchors(
             )[:8]
         )
 
-    if not candidates:
+    def select_candidates(pool: list[_AnchorCandidate]) -> list[_AnchorCandidate]:
+        if not pool:
+            return []
+        pool = sorted(pool, key=lambda item: (item.line_index, item.start_word, item.end_word))
+        scores: list[float] = []
+        predecessors: list[int | None] = []
+        for index, candidate in enumerate(pool):
+            best_score = candidate.confidence + 0.2
+            best_predecessor: int | None = None
+            for previous_index in range(index):
+                previous = pool[previous_index]
+                if (previous.line_index >= candidate.line_index
+                        or previous.end_word > candidate.start_word
+                        or previous.start_ms >= candidate.start_ms):
+                    continue
+                score = scores[previous_index] + candidate.confidence + 0.2
+                if score > best_score:
+                    best_score = score
+                    best_predecessor = previous_index
+            scores.append(best_score)
+            predecessors.append(best_predecessor)
+        cursor = max(range(len(pool)), key=lambda index: scores[index])
+        selected: list[_AnchorCandidate] = []
+        while cursor is not None:
+            selected.append(pool[cursor])
+            cursor = predecessors[cursor]
+        return list(reversed(selected))
+
+    selected = select_candidates(candidates)
+
+    # Short phrases are safe only when exact and unambiguous in their local context.
+    short_lines = [
+        (line_index, normalize_text(str(line.get("text", ""))))
+        for line_index, line in enumerate(lines)
+        if 0 < len(normalize_text(str(line.get("text", "")))) < 4
+    ]
+    short_selected: list[_AnchorCandidate] = []
+    for line_index, target in short_lines:
+        previous = max((item for item in selected + short_selected if item.line_index < line_index),
+                       default=None, key=lambda item: item.line_index)
+        following = min((item for item in selected if item.line_index > line_index),
+                        default=None, key=lambda item: item.line_index)
+        lower = previous.end_word if previous else 0
+        upper = following.start_word if following else len(usable_words)
+        if any(other_index != line_index and other_target == target
+               and (previous is None or other_index > previous.line_index)
+               and (following is None or other_index < following.line_index)
+               for other_index, other_target in short_lines):
+            continue
+        matches = []
+        for start_index in range(lower, upper):
+            candidate_text = ""
+            for end_index in range(start_index + 1, upper + 1):
+                candidate_text += normalized_words[end_index - 1]
+                if candidate_text == target:
+                    matches.append((start_index, end_index))
+                    break
+                if len(candidate_text) >= len(target):
+                    break
+        if len(matches) != 1:
+            continue
+        start_index, end_index = matches[0]
+        start_ms = max(0, round(usable_words[start_index].start * 1000))
+        if ((previous is not None and start_ms <= previous.start_ms)
+                or (following is not None and start_ms >= following.start_ms)):
+            continue
+        if any(item.end_word > start_index and end_index > item.start_word
+               for item in selected + short_selected):
+            continue
+        short_selected.append(_AnchorCandidate(
+            line_index=line_index,
+            start_word=start_index,
+            end_word=end_index,
+            start_ms=start_ms,
+            end_ms=max(round(usable_words[start_index].start * 1000) + 120,
+                       round(usable_words[end_index - 1].end * 1000)),
+            text_similarity=1.0,
+            word_probability=sum(max(0.0, min(1.0, usable_words[index].probability))
+                                for index in range(start_index, end_index)) / (end_index - start_index),
+        ))
+        if short_selected[-1].word_probability < min_word_probability:
+            short_selected.pop()
+    selected = sorted(selected + short_selected, key=lambda item: item.line_index)
+    if not selected:
         return []
-
-    candidates.sort(key=lambda item: (item.line_index, item.start_word, item.end_word))
-    scores: list[float] = []
-    predecessors: list[int | None] = []
-    for index, candidate in enumerate(candidates):
-        best_score = candidate.confidence + 0.2
-        best_predecessor: int | None = None
-        for previous_index in range(index):
-            previous = candidates[previous_index]
-            if (
-                previous.line_index >= candidate.line_index
-                or previous.end_word > candidate.start_word
-                or previous.start_ms >= candidate.start_ms
-            ):
-                continue
-            score = scores[previous_index] + candidate.confidence + 0.2
-            if score > best_score:
-                best_score = score
-                best_predecessor = previous_index
-        scores.append(best_score)
-        predecessors.append(best_predecessor)
-
-    cursor = max(range(len(candidates)), key=lambda index: scores[index])
-    selected: list[_AnchorCandidate] = []
-    while cursor is not None:
-        selected.append(candidates[cursor])
-        cursor = predecessors[cursor]
-    selected.reverse()
 
     return [
         {

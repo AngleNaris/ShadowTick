@@ -49,9 +49,21 @@ foreach ($library in $requiredCudaLibraries) {
     --collect-all faster_whisper `
     --collect-all lightning `
     --collect-all pykakasi `
+    --collect-all g2p_en `
+    --collect-all g2pk2 `
+    --collect-all mecab `
+    --collect-all mecab_ko_dic `
+    --add-data "${runtime}\nltk_data;nltk_data" `
     --hidden-import export_onnx `
     --collect-all socksio `
     --collect-all torch_directml `
     (Join-Path $sidecar 'run.py')
+
+if ($LASTEXITCODE -ne 0) {
+    throw "AI sidecar build failed with exit code $LASTEXITCODE"
+}
+if (-not (Test-Path -LiteralPath (Join-Path $output 'shadowtick-ai.exe'))) {
+    throw 'AI sidecar build did not create shadowtick-ai.exe'
+}
 
 Write-Host "AI sidecar created: $output"

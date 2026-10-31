@@ -4,6 +4,21 @@ export const clamp = (value: number, min: number, max: number) =>
 export const roundTo = (value: number, step: number) =>
   Math.round(value / step) * step
 
+export function timelineWheelDelta(event: Pick<WheelEvent, 'deltaX' | 'deltaY' | 'deltaMode'>, width: number) {
+  const x = Number.isFinite(event.deltaX) ? event.deltaX : 0
+  const y = Number.isFinite(event.deltaY) ? event.deltaY : 0
+  return (Math.abs(x) >= Math.abs(y) ? x : y) * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? width : 1)
+}
+
+export function magneticSnap(value: number, offsets: number[], boundaries: number[], threshold: number, step: number) {
+  let correction = Infinity
+  for (const offset of offsets) for (const boundary of boundaries) {
+    const distance = boundary - (value + offset)
+    if (Math.abs(distance) < Math.abs(correction)) correction = distance
+  }
+  return Math.abs(correction) <= threshold ? value + correction : roundTo(value, step)
+}
+
 export const isValidTimingRange = (
   range: { startMs: number; endMs: number },
   durationMs?: number,

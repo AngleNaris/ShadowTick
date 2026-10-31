@@ -6,6 +6,7 @@ output/
 .playwright-mcp/
 .playwright-cli/
 .codex/
+.deepseek-harness/
 
 /build/*
 !/build/icon.svg
