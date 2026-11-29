@@ -11,6 +11,9 @@ const {
 } = require('./update.cjs')
 
 const projectRoot = path.resolve(__dirname, '..')
+if (process.env.SHADOW_MANAGED_PRODUCT_ID === 'shadowtick' && process.env.APPDATA) {
+  app.setPath('userData', path.join(process.env.APPDATA, 'THE SHADOW', 'ShadowTick'))
+}
 const activeSidecars = new Set()
 const alignmentRequests = new Map()
 const DEFAULT_AI_TIMEOUT_MS = 4 * 60 * 60 * 1000
@@ -205,8 +208,13 @@ function createAiModelResources(modelRoot) {
 }
 
 function resolveAiModelResources() {
+  const managedDefault =
+    process.env.SHADOW_MANAGED_PRODUCT_ID === 'shadowtick' && process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, 'THE SHADOW', 'ShadowTick', 'ai-models')
+      : null
   const modelRoot = process.env.SHADOWTICK_AI_MODEL_ROOT ||
     process.env.SHADOWTICK_AI_CACHE_ROOT ||
+    managedDefault ||
     path.join(app.getPath('userData'), 'ai-models')
   return createAiModelResources(path.resolve(modelRoot))
 }
@@ -946,14 +954,101 @@ function createWindow() {
   else void window.loadFile(path.join(projectRoot, 'dist', 'index.html'))
 }
 
+function emitProbeReport(payload) {
+  const line = `${JSON.stringify(payload)}\n`
+  const reportFile = process.env.SHADOW_PROBE_REPORT_FILE
+  if (reportFile) {
+    try {
+      fs.writeFileSync(reportFile, line, 'utf8')
+    } catch {
+      // ignore file write fallback errors
+    }
+  }
+  try {
+    fs.writeSync(1, line)
+  } catch {
+    try {
+      process.stdout.write(line)
+    } catch {
+      // Windows GUI subsystem may detach stdout when not piped
+    }
+  }
+}
+
+function runShadowProbeIfRequested() {
+  const isVersion = process.argv.includes('--shadow-version')
+  const isSelfTest = process.argv.includes('--shadow-self-test')
+  if (!isVersion && !isSelfTest) return false
+
+  const version = app.getVersion()
+  if (isVersion && !isSelfTest) {
+    emitProbeReport({
+      schemaVersion: 1,
+      productId: 'shadowtick',
+      version,
+      ok: true,
+      checks: [{ id: 'version', ok: true }],
+    })
+    app.exit(0)
+    return true
+  }
+
+  const sidecar = resolveSidecarCommand()
+  const sidecarOk = Boolean(sidecar.command && fs.existsSync(sidecar.command))
+
+  const ffmpegCmd = process.env.SHADOWTICK_FFMPEG || 'ffmpeg'
+  const ffRes = spawnSync(ffmpegCmd, ['-version'], {
+    windowsHide: true,
+    stdio: 'pipe',
+    timeout: 10_000,
+  })
+  const ffmpegOk = !ffRes.error && ffRes.status === 0
+
+  let modelDirOk = false
+  let modelsMissing = false
+  try {
+    const res = resolveAiModelResources()
+    fs.mkdirSync(res.modelRoot, { recursive: true })
+    modelDirOk = fs.existsSync(res.modelRoot)
+    const reqPkgs = AI_MODEL_PACKAGES.filter(p => p.required)
+    modelsMissing = reqPkgs.some(p => inspectModelPackage(res, p).invalid.length > 0)
+  } catch {
+    modelDirOk = false
+  }
+
+  const allOk = sidecarOk && ffmpegOk && modelDirOk
+  emitProbeReport({
+    schemaVersion: 1,
+    productId: 'shadowtick',
+    version,
+    ok: allOk,
+    checks: [
+      { id: 'ai-sidecar', ok: sidecarOk },
+      { id: 'ffmpeg', ok: ffmpegOk },
+      { id: 'model-dir', ok: modelDirOk },
+      { id: 'offline-models', ok: true, optionalMissing: modelsMissing },
+    ],
+  })
+  app.exit(allOk ? 0 : 1)
+  return true
+}
+
 app.whenReady().then(() => {
+  if (runShadowProbeIfRequested()) return
   Menu.setApplicationMenu(null)
   ipcMain.handle('app:get-info', () => ({
     name: 'ShadowTick',
     version: app.getVersion(),
   }))
   ipcMain.handle('app:check-for-updates', () => checkForGithubUpdate())
-  ipcMain.handle('app:open-releases', () => shell.openExternal(RELEASES_URL))
+  ipcMain.handle('app:open-releases', () => {
+    const mgr = process.env.SHADOW_MANAGER_EXE
+    if (mgr && fs.existsSync(mgr)) {
+      spawn(mgr, ['--product', 'shadowtick'], { detached: true, stdio: 'ignore', windowsHide: false }).unref()
+      return
+    }
+    return shell.openExternal(RELEASES_URL)
+  })
   ipcMain.handle('ai:get-model-status', () => getAiModelStatus())
   ipcMain.handle('ai:download-models', async (event, ids) => (
     await downloadAiModelPackages(ids, event.sender)
