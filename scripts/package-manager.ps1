@@ -46,6 +46,10 @@ try {
             directories = @{ output = $EbOut }
             files = @("dist/**/*", "desktop/**/*", "package.json")
             extraResources = @(
+                @{ from = "desktop/shared-ai.cjs"; to = "shared-ai.cjs" }
+                @{ from = "ai-sidecar"; to = "ai-source"; filter = @("shadowtick_ai/**/*.py","vendor/SOFA/**/*","!**/__pycache__/**") }
+                @{ from = "build/agent/shadowtick-cli.mjs"; to = "shadowtick-cli.mjs" }
+                @{ from = "scripts/shadowtick-cli.cmd"; to = "shadowtick-cli.cmd" }
                 @{ from = "build/icon.ico"; to = "app-icon.ico" }
             )
             win = @{ target = @("dir"); icon = "build/icon.ico" }

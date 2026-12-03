@@ -148,3 +148,15 @@ npm run desktop:dist
 本仓库目前没有声明项目级开源许可证。第三方组件保留各自的许可证与版权声明。
 
 项目仓库：[AngleNaris/ShadowTick](https://github.com/AngleNaris/ShadowTick)
+
+### Agent 命令行
+
+运行 `npm run build` 后，用 `node build/agent/shadowtick-cli.mjs --help` 查看全部命令。Windows 应用包使用 `resources/shadowtick-cli.cmd`。将 `import song.lrc` 的 JSON 结果送入 `edit - patch.json`，编辑结果可直接送入 `export srt -`。edit 的补丁是按顺序执行的数组，每项含零基行号 index、删除行数 deleteCount 和替换行数组 lines。
+
+`align request.json` 使用已安装的模型。逐字请求示例见下方，mediaPath 相对于执行命令的目录。使用 `SHADOWTICK_AI_MODEL_ROOT` 可显式选择安装目录。
+
+```json
+{"mode":"word","mediaPath":"voice.wav","durationMs":1500,"lines":[{"id":"line-1","text":"Hello","startMs":0,"endMs":1500,"units":[{"id":"word-1","text":"Hello"}]}]}
+```
+
+用 `models list` 查询桌面端模型目录，用 `models verify <id>` 检查模型文件，用 `models install <id>` 安装或复用已校验的模型。以上命令复用桌面应用的安装器，可从脚本直接调用。

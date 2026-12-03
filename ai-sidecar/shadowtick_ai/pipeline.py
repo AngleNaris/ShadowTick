@@ -38,6 +38,9 @@ def _progress(
 
 
 def _resolve_ffmpeg() -> str:
+    shared = os.environ.get("SHADOW_RUNTIME_FFMPEG")
+    if shared and Path(shared).is_absolute() and Path(shared).is_file():
+        return shared
     configured = os.environ.get("SHADOWTICK_FFMPEG")
     if configured and Path(configured).is_file():
         return configured

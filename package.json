@@ -6,7 +6,7 @@
   "main": "desktop/main.cjs",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "tsc -b && vite build && node scripts/build-agent.mjs",
     "test:media-analysis": "node --experimental-strip-types scripts/check-media-analysis.mjs",
     "test:word-ai-bridge": "node scripts/check-word-ai-bridge.cjs",
     "test:word-timing": "node --experimental-strip-types scripts/check-word-timing.mjs",
@@ -48,6 +48,10 @@
       "package.json"
     ],
     "extraResources": [
+      {"from":"desktop/shared-ai.cjs","to":"shared-ai.cjs"},
+      {"from":"ai-sidecar","to":"ai-source","filter":["shadowtick_ai/**/*.py","vendor/SOFA/**/*","!**/__pycache__/**"]},
+      {"from":"build/agent/shadowtick-cli.mjs","to":"shadowtick-cli.mjs"},
+      {"from":"scripts/shadowtick-cli.cmd","to":"shadowtick-cli.cmd"},
       {
         "from": "build/ai-sidecar/shadowtick-ai.exe",
         "to": "ai-sidecar/shadowtick-ai.exe"

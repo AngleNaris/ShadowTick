@@ -513,6 +513,16 @@ async function downloadAiModelPackages(ids, webContents) {
   if (activeModelDownload) throw new Error('已有模型正在下载')
   const resources = resolveAiModelResources()
   const selected = [...new Set(ids)].map((id) => AI_MODEL_PACKAGES.find((item) => item.id === id))
+  // SQLite releases the writer lock even if a separate CLI or desktop process exits mid-download.
+  fs.mkdirSync(resources.modelRoot, {recursive: true})
+  const {DatabaseSync} = require('node:sqlite')
+  const lock = new DatabaseSync(path.join(resources.modelRoot, '.download-lock.sqlite'))
+  try {
+    lock.exec('BEGIN IMMEDIATE')
+  } catch (error) {
+    lock.close()
+    throw error.errcode === 5 ? new Error('另一个进程正在安装模型') : error
+  }
   activeModelDownload = (async () => {
     const work = []
     for (const modelPackage of selected) {
@@ -567,7 +577,7 @@ async function downloadAiModelPackages(ids, webContents) {
     }
     sendModelProgress(webContents, 100, '所选模型已下载并通过校验')
     return getAiModelStatus()
-  })().finally(() => { activeModelDownload = null })
+  })().finally(() => { lock.close(); activeModelDownload = null })
   return await activeModelDownload
 }
 
@@ -641,6 +651,9 @@ function stopSidecar(child) {
 }
 
 function resolveSidecarCommand() {
+  const root = app.isPackaged ? path.join(process.resourcesPath, 'ai-source') : path.join(projectRoot, 'ai-sidecar')
+  const shared = require('./shared-ai.cjs').sharedAi(root)
+  if (shared) return shared
   const configuredExecutable = process.env.SHADOWTICK_AI_EXECUTABLE
   if (configuredExecutable) return { command: configuredExecutable, args: [] }
 
@@ -996,7 +1009,9 @@ function runShadowProbeIfRequested() {
   const sidecar = resolveSidecarCommand()
   const sidecarOk = Boolean(sidecar.command && fs.existsSync(sidecar.command))
 
-  const ffmpegCmd = process.env.SHADOWTICK_FFMPEG || 'ffmpeg'
+  const shared = process.env.SHADOW_RUNTIME_FFMPEG
+  const ffmpegCmd = shared && path.isAbsolute(shared) && fs.statSync(shared, {throwIfNoEntry:false})?.isFile()
+    ? shared : process.env.SHADOWTICK_FFMPEG || 'ffmpeg'
   const ffRes = spawnSync(ffmpegCmd, ['-version'], {
     windowsHide: true,
     stdio: 'pipe',
@@ -1033,7 +1048,37 @@ function runShadowProbeIfRequested() {
   return true
 }
 
-app.whenReady().then(() => {
+async function modelCli(args) {
+  const [action,...ids] = args
+  if (action === 'list' && !ids.length) return getAiModelStatus()
+  if (action === 'verify' && ids.length) {
+    const resources = resolveAiModelResources()
+    const reports = []
+    for (const id of ids) {
+      const item = AI_MODEL_PACKAGES.find(pkg => pkg.id === id)
+      if (!item) throw Error('Unknown model package: ' + id)
+      const {invalid} = await verifyModelPackage(resources, item)
+      reports.push({id, invalid: invalid.map(entry => entry.relativePath)})
+    }
+    return {verified: reports.every(report => !report.invalid.length), packages: reports}
+  }
+  if (action === 'install' && ids.length) return downloadAiModelPackages(ids, {isDestroyed: () => true})
+  throw Error('Expected models list, verify ID... or install ID...')
+}
+
+app.whenReady().then(async () => {
+  const modelIndex = process.argv.indexOf('--shadow-model-cli')
+  if (modelIndex !== -1) {
+    try {
+      const data = await modelCli(process.argv.slice(modelIndex + 1))
+      fs.writeSync(1, JSON.stringify({data}) + '\n')
+      app.exit(0)
+    } catch (error) {
+      fs.writeSync(2, String(error.message) + '\n')
+      app.exit(1)
+    }
+    return
+  }
   if (runShadowProbeIfRequested()) return
   Menu.setApplicationMenu(null)
   ipcMain.handle('app:get-info', () => ({
