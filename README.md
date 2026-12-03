@@ -160,3 +160,5 @@ npm run desktop:dist
 ```
 
 用 `models list` 查询桌面端模型目录，用 `models verify <id>` 检查模型文件，用 `models install <id>` 安装或复用已校验的模型。以上命令复用桌面应用的安装器，可从脚本直接调用。
+
+逐词调整使用 `words LINES.json PATCH.json`，支持相对行首的毫秒时间、批量平移、边界调整、拆词合词、时长分配、粘贴节奏、合并 AI 草稿和复核。例：`[{"line":0,"op":"distribute"},{"line":0,"op":"review","first":0,"last":1}]`。运行 `words --help` 查看字段，输出可直接送入 export。

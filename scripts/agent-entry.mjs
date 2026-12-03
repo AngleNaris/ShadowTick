@@ -8,7 +8,10 @@ import { createRequire } from 'node:module'
 import { parseImportedFile } from '../src/lib/parsers.ts'
 import { validateLines, buildLrc, buildSrt, buildAss } from '../src/lib/exporters.ts'
 
+import {editWords, wordHelp} from './agent-words.mjs'
+
 const usage = {
+  words: wordHelp,
   models: 'models list | models verify ID... | models install ID...   Inspect installed packages, verify hashes, or download and verify using the desktop model manager.',
   import: 'import LYRICS_FILE   Read plain text, LRC, SRT or ASS and return editable lyric lines.',
   edit: 'edit JSON_FILE PATCH_FILE   Apply ordered edits to lyric lines. Each patch is {index,deleteCount,lines:[...]} (zero-based). Use - for one input. Output can be piped into validate or export.',
@@ -62,6 +65,12 @@ function execute([command, ...args]) {
     const {data} = JSON.parse(line)
     if (action === 'verify' && !data.verified) throw Error('Model verification failed: ' + JSON.stringify(data.packages))
     return data
+  }
+  if (command === 'words' && args.length === 2) {
+    if (args.every(arg => arg === '-')) invalid('Only one input may use stdin')
+    const lines = readLines(args[0])
+    const patches = JSON.parse(read(args[1]))
+    try { return editWords(lines,patches) } catch (error) { invalid(error.message) }
   }
   if (command === 'edit' && args.length === 2) {
     if (args.every(arg => arg === '-')) invalid('Only one input may use stdin')
