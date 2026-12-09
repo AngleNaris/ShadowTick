@@ -100,6 +100,11 @@ def _run_separator(
     separator = Separator(
         **separator_options,
     )
+    if sys.platform == "darwin":
+        # audio-separator auto-selects MPS/CoreML on Apple Silicon. This port
+        # uses its CPU baseline until the production model is validated on GPU.
+        separator.torch_device = separator.torch_device_cpu
+        separator.onnx_execution_provider = ["CPUExecutionProvider"]
     separator.load_model(model_filename=model_filename)
     outputs = separator.separate(str(media_path))
     candidates = [
@@ -359,7 +364,7 @@ def _transcribe_words(
 def _worker_command() -> list[str]:
     if getattr(sys, "frozen", False):
         return [sys.executable, "--whisper-worker"]
-    return [sys.executable, "-m", "shadowtick_ai", "--whisper-worker"]
+    return [sys.executable, "-B", "-m", "shadowtick_ai", "--whisper-worker"]
 
 
 def _transcribe_words_in_worker(
@@ -468,7 +473,10 @@ def _transcribe_with_fallback(
 ) -> tuple[list[TimedWord], str]:
     runtimes, probe_message = _resolve_whisper_runtimes()
     if runtimes[0][0] != "cuda":
-        warnings.append(f"CUDA 歌声识别不可用，已使用 CPU 稳定模式：{probe_message}")
+        if sys.platform == "darwin":
+            warnings.append("macOS 使用 CPU 歌声识别")
+        else:
+            warnings.append(f"CUDA 歌声识别不可用，已使用 CPU 稳定模式：{probe_message}")
 
     last_progress = 48
     failures: list[str] = []

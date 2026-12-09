@@ -15,6 +15,7 @@
     "preview": "vite preview",
     "desktop:open": "node scripts/open-desktop.cjs",
     "desktop:start": "npm run build && electron .",
+    "desktop:dist:mac": "npm run build && node scripts/package-macos.cjs",
     "desktop:dist": "npm run build && npm run ai:cuda-runtime && npm run ai:bundle && electron-builder --win nsis",
     "ai:setup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-ai.ps1",
     "ai:cuda-runtime": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-cuda-runtime.ps1",
@@ -50,20 +51,16 @@
     "extraResources": [
       {"from":"desktop/shared-ai.cjs","to":"shared-ai.cjs"},
       {"from":"ai-sidecar","to":"ai-source","filter":["shadowtick_ai/**/*.py","vendor/SOFA/**/*","!**/__pycache__/**"]},
-      {"from":"build/agent/shadowtick-cli.mjs","to":"shadowtick-cli.mjs"},
-      {"from":"scripts/shadowtick-cli.cmd","to":"shadowtick-cli.cmd"},
-      {
-        "from": "build/ai-sidecar/shadowtick-ai.exe",
-        "to": "ai-sidecar/shadowtick-ai.exe"
-      },
-      {
-        "from": "build/icon.ico",
-        "to": "app-icon.ico"
-      }
+      {"from":"build/agent/shadowtick-cli.mjs","to":"shadowtick-cli.mjs"}
     ],
     "win": {
       "target": "nsis",
-      "icon": "build/icon.ico"
+      "icon": "build/icon.ico",
+      "extraResources": [
+        {"from":"scripts/shadowtick-cli.cmd","to":"shadowtick-cli.cmd"},
+        {"from":"build/ai-sidecar/shadowtick-ai.exe","to":"ai-sidecar/shadowtick-ai.exe"},
+        {"from":"build/icon.ico","to":"app-icon.ico"}
+      ]
     },
     "nsis": {
       "artifactName": "ShadowTick-Setup-${version}.${ext}",

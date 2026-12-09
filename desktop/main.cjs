@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, net, screen, shell } = require('electron')
+const { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, net, screen, shell } = require('electron')
 const { spawn, spawnSync } = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
@@ -11,8 +11,26 @@ const {
 } = require('./update.cjs')
 
 const projectRoot = path.resolve(__dirname, '..')
-if (process.env.SHADOW_MANAGED_PRODUCT_ID === 'shadowtick' && process.env.APPDATA) {
-  app.setPath('userData', path.join(process.env.APPDATA, 'THE SHADOW', 'ShadowTick'))
+if (process.env.SHADOW_MANAGED_PRODUCT_ID === 'shadowtick') {
+  const base = process.platform === 'darwin' ? app.getPath('appData') : process.env.APPDATA
+  if (base) app.setPath('userData', path.join(base, 'THE SHADOW', 'ShadowTick'))
+}
+
+function resolveFfmpeg() {
+  const shared = process.env.SHADOW_RUNTIME_FFMPEG
+  if (shared && path.isAbsolute(shared) && fs.statSync(shared, { throwIfNoEntry: false })?.isFile()) return shared
+  if (process.env.SHADOWTICK_FFMPEG) return process.env.SHADOWTICK_FFMPEG
+  if (process.platform === 'darwin') {
+    const candidates = [
+      app.isPackaged && path.join(process.resourcesPath, 'media', 'ffmpeg'),
+      '/opt/homebrew/bin/ffmpeg',
+      '/usr/local/bin/ffmpeg',
+    ]
+    for (const candidate of candidates) {
+      if (candidate && fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate
+    }
+  }
+  return 'ffmpeg'
 }
 const activeSidecars = new Set()
 const alignmentRequests = new Map()
@@ -431,7 +449,9 @@ async function downloadModelFileWithRetry(entry, destination, onProgress, onRetr
 function prepareSofaModel(resources, webContents, modelPackage, progressStart, progressSpan) {
   const sidecar = resolveSidecarCommand()
   if (!fs.existsSync(sidecar.command)) {
-    throw new Error('本地 AI 运行时尚未安装。请重新安装 ShadowTick。')
+    throw new Error(process.platform === 'darwin'
+      ? '未配置 macOS AI 运行时。请提供 SHADOWTICK_AI_PYTHON 或由 Manager 配置兼容的共享 Python。'
+      : '本地 AI 运行时尚未安装。请重新安装 ShadowTick。')
   }
   const archive = path.join(resources.modelRoot, modelPackage.archive.relativePath)
   const modelEntry = modelPackage.entries.find(({ relativePath }) => relativePath.endsWith('/model.onnx'))
@@ -449,8 +469,9 @@ function prepareSofaModel(resources, webContents, modelPackage, progressStart, p
       prepare.dictionarySha256 || '',
     ], {
       cwd: sidecar.cwd || path.dirname(sidecar.command),
+      detached: process.platform === 'darwin',
       windowsHide: true,
-      env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1' },
+      env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1' },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     activeSidecars.add(child)
@@ -640,6 +661,13 @@ async function ensureAiModelResources(webContents, requestId, wordMode = false, 
 
 function stopSidecar(child) {
   if (!child || child.exitCode !== null || child.killed) return
+  if (process.platform === 'darwin' && child.pid) {
+    // Python may be waiting on a Whisper/FFmpeg worker. Terminate the whole
+    // group created for this request without touching other app processes.
+    try { process.kill(-child.pid, 'SIGTERM'); return } catch (error) {
+      if (error.code !== 'ESRCH') throw error
+    }
+  }
   if (process.platform === 'win32' && child.pid) {
     spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
       windowsHide: true,
@@ -652,11 +680,19 @@ function stopSidecar(child) {
 
 function resolveSidecarCommand() {
   const root = app.isPackaged ? path.join(process.resourcesPath, 'ai-source') : path.join(projectRoot, 'ai-sidecar')
-  const shared = require('./shared-ai.cjs').sharedAi(root)
+  // electron-builder places this entry in extraResources, outside app.asar.
+  const sharedModule = app.isPackaged ? path.join(process.resourcesPath, 'shared-ai.cjs') : './shared-ai.cjs'
+  const shared = require(sharedModule).sharedAi(root)
   if (shared) return shared
   const configuredExecutable = process.env.SHADOWTICK_AI_EXECUTABLE
   if (configuredExecutable) return { command: configuredExecutable, args: [] }
 
+  if (process.platform === 'darwin') {
+    const python = process.env.SHADOWTICK_AI_PYTHON
+    if (python && path.isAbsolute(python)) {
+      return { command: python, args: ['-B', '-E', '-s', '-m', 'shadowtick_ai'], cwd: root }
+    }
+  }
   if (app.isPackaged) {
     const executable = path.join(
       process.resourcesPath,
@@ -683,7 +719,9 @@ async function runAiSidecar(request, webContents, signal) {
   const sidecar = resolveSidecarCommand()
   const logPath = getAiLogPath()
   if (!fs.existsSync(sidecar.command)) {
-    throw new Error('本地 AI 运行时尚未安装。请重新安装 ShadowTick。')
+    throw new Error(process.platform === 'darwin'
+      ? '未配置 macOS AI 运行时。请提供 SHADOWTICK_AI_PYTHON 或由 Manager 配置兼容的共享 Python。'
+      : '本地 AI 运行时尚未安装。请重新安装 ShadowTick。')
   }
   const {
     resources: aiModels,
@@ -712,13 +750,25 @@ async function runAiSidecar(request, webContents, signal) {
       offlineModels: true,
     })
 
+    // audio-separator also launches a bare 'ffmpeg', independently of the
+    // sidecar's explicit FFmpeg command. Finder does not inherit shell PATH.
+    const ffmpeg = process.platform === 'darwin' ? resolveFfmpeg() : null
+    const mediaEnv = ffmpeg ? {
+      SHADOWTICK_FFMPEG: ffmpeg,
+      ...(path.isAbsolute(ffmpeg) ? {
+        PATH: [path.dirname(ffmpeg), process.env.PATH || '/usr/bin:/bin'].join(path.delimiter),
+      } : {}),
+    } : {}
     const child = spawn(sidecar.command, sidecar.args, {
       cwd: sidecar.cwd || path.dirname(sidecar.command),
+      detached: process.platform === 'darwin',
       windowsHide: true,
       env: {
         ...process.env,
         PYTHONUTF8: '1',
+        ...mediaEnv,
         PYTHONUNBUFFERED: '1',
+        PYTHONDONTWRITEBYTECODE: '1',
         HF_HUB_OFFLINE: '1',
         HF_HUB_DISABLE_TELEMETRY: '1',
         TRANSFORMERS_OFFLINE: '1',
@@ -947,10 +997,12 @@ function createWindow() {
     minHeight: Math.min(680, windowHeight),
     maxHeight: windowHeight,
     backgroundColor: '#111315',
-    autoHideMenuBar: true,
-    icon: app.isPackaged
-      ? path.join(process.resourcesPath, 'app-icon.ico')
-      : path.join(projectRoot, 'build', 'icon.ico'),
+    ...(process.platform !== 'darwin' ? {
+      autoHideMenuBar: true,
+      icon: app.isPackaged
+        ? path.join(process.resourcesPath, 'app-icon.ico')
+        : path.join(projectRoot, 'build', 'icon.ico'),
+    } : {}),
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -960,7 +1012,7 @@ function createWindow() {
     },
   })
 
-  window.setMenuBarVisibility(false)
+  if (process.platform !== 'darwin') window.setMenuBarVisibility(false)
   window.once('ready-to-show', () => window.show())
   const devUrl = process.env.SHADOWTICK_DEV_URL
   if (devUrl) void window.loadURL(devUrl)
@@ -1009,9 +1061,7 @@ function runShadowProbeIfRequested() {
   const sidecar = resolveSidecarCommand()
   const sidecarOk = Boolean(sidecar.command && fs.existsSync(sidecar.command))
 
-  const shared = process.env.SHADOW_RUNTIME_FFMPEG
-  const ffmpegCmd = shared && path.isAbsolute(shared) && fs.statSync(shared, {throwIfNoEntry:false})?.isFile()
-    ? shared : process.env.SHADOWTICK_FFMPEG || 'ffmpeg'
+  const ffmpegCmd = resolveFfmpeg()
   const ffRes = spawnSync(ffmpegCmd, ['-version'], {
     windowsHide: true,
     stdio: 'pipe',
@@ -1080,7 +1130,23 @@ app.whenReady().then(async () => {
     return
   }
   if (runShadowProbeIfRequested()) return
-  Menu.setApplicationMenu(null)
+  if (process.platform === 'darwin') {
+    Menu.setApplicationMenu(Menu.buildFromTemplate([
+      { role: 'appMenu' },
+      { label: '编辑', submenu: [
+        { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' },
+      ] },
+      { role: 'windowMenu' },
+    ]))
+    if (app.isPackaged) {
+      // Raw raster from the same square ICNS. Do not ask Icon Services to theme it.
+      const icon = nativeImage.createFromPath(path.join(process.resourcesPath, 'dock-icon.png'))
+      if (icon.isEmpty()) throw Error('Missing macOS Dock artwork')
+      app.dock.setIcon(icon)
+    }
+  } else {
+    Menu.setApplicationMenu(null)
+  }
   ipcMain.handle('app:get-info', () => ({
     name: 'ShadowTick',
     version: app.getVersion(),
@@ -1160,6 +1226,10 @@ app.whenReady().then(async () => {
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()
 })
+
+if (process.platform === 'darwin') {
+  process.once('SIGTERM', () => app.quit())
+}
 
 app.on('before-quit', () => {
   for (const child of activeSidecars) stopSidecar(child)

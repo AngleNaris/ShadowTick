@@ -162,3 +162,36 @@ npm run desktop:dist
 用 `models list` 查询桌面端模型目录，用 `models verify <id>` 检查模型文件，用 `models install <id>` 安装或复用已校验的模型。以上命令复用桌面应用的安装器，可从脚本直接调用。
 
 逐词调整使用 `words LINES.json PATCH.json`，支持相对行首的毫秒时间、批量平移、边界调整、拆词合词、时长分配、粘贴节奏、合并 AI 草稿和复核。例：`[{"line":0,"op":"distribute"},{"line":0,"op":"review","first":0,"last":1}]`。运行 `words --help` 查看字段，输出可直接送入 export。
+
+## Apple Silicon macOS 本地构建
+
+在原生 arm64 的 Node 22 和 macOS Command Line Tools 环境中执行：
+
+```sh
+npm ci
+npm run desktop:dist:mac -- /absolute/path/to/arm64/ffmpeg
+node scripts/smoke-macos.mjs
+```
+
+制品位于 `release/mac-arm64/ShadowTick.app`。传入可独立运行的 FFmpeg，它会在签名前放到 ASAR 外。脚本验证本机 ad-hoc 签名，不做公证。生成器沿用 ShadowManager 的方形图标设计，构建将同一个直角 ICNS 的无裁切 PNG 注入运行时 Dock。macOS 27.0 仍会风格化静态图标。桌面验收使用隔离 profile、回环 CDP 端口及临时 WAV，结束即清理。
+
+音频、波形和手工时间轴不需要 Python。AI 使用独立的 arm64 Python 3.11/3.12 运行时，Mac 不打包 Windows CUDA 或 DirectML。可在仓内准备一个虚拟环境并显式给桌面进程配置：
+
+```sh
+uv venv --python 3.11 .ai-runtime/venv
+uv pip install --python .ai-runtime/venv/bin/python ./ai-sidecar
+.ai-runtime/venv/bin/python scripts/prepare-pronunciation.py
+SHADOWTICK_AI_PYTHON="$PWD/.ai-runtime/venv/bin/python" \
+  release/mac-arm64/ShadowTick.app/Contents/MacOS/ShadowTick
+```
+
+Manager 也可以通过现有的共享 Python 和 FFmpeg 路径接入。还需在应用内安装并核验对应离线模型。Apple Silicon 首先使用 CPU。也可指定仓内模型目录，使用相同的下载与校验逻辑，并运行桌面 AI 冒烟：
+
+```sh
+export SHADOWTICK_AI_MODEL_ROOT="$PWD/.ai-runtime/models"
+export SHADOWTICK_AI_PYTHON="$PWD/.ai-runtime/venv/bin/python"
+release/mac-arm64/ShadowTick.app/Contents/MacOS/ShadowTick --shadow-model-cli install whisper separator
+SHADOWTICK_SMOKE_AI=1 node scripts/smoke-macos.mjs
+```
+
+AI 冒烟使用真实合成语音检查整句对齐，不覆盖 SOFA 逐字精修或歌声数据集的质量验收。

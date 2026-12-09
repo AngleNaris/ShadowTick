@@ -3166,7 +3166,10 @@ function App() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (isTextEditingTarget(event.target)) return
-      if (event.target instanceof HTMLElement && event.target.closest('[role="separator"], [role="dialog"], [role="menu"]')) return
+      if (event.target instanceof HTMLElement) {
+        if (event.target.closest('[role="separator"], [role="dialog"], [role="menu"]')) return
+        if ((event.key === 'Enter' || event.key === ' ') && event.target.closest('.timeline-segment')) return
+      }
       if (event.code === 'Space') {
         event.preventDefault()
         event.stopPropagation()
