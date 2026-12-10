@@ -2315,6 +2315,11 @@ function App() {
     }
     try {
       const modelStatus = await window.shadowtickDesktop!.getModelStatus()
+      if (modelStatus.runtime && !modelStatus.runtime.ready) {
+        setSettingsOpen(true)
+        setNotice(`${modelStatus.runtime.summary} · 请在设置中查看启用指引`)
+        return
+      }
       const missingModels = modelStatus.packages.filter(
         (item) => item.required && !item.ready,
       )

@@ -85,6 +85,7 @@ export function SettingsDialog({
   const [accent, setAccentState] = useState(readAccentColor)
   const [accentInput, setAccentInput] = useState(readAccentColor)
   const modelPackages = modelStatus?.packages ?? MODEL_PREVIEW
+  const aiRuntime = modelStatus?.runtime
   const activeTabIndex = SETTINGS_TABS.findIndex(([id]) => id === tab)
   const paneClassName = (paneTab: SettingsTab) => {
     const paneIndex = SETTINGS_TABS.findIndex(([id]) => id === paneTab)
@@ -260,6 +261,17 @@ export function SettingsDialog({
                   {modelPackages.filter((item) => item.ready).length} / {modelPackages.length}
                 </span>
               </div>
+              {aiRuntime && !aiRuntime.ready ? (
+                <div className="ai-runtime-notice" role="status">
+                  <div className="ai-runtime-notice__head">
+                    <strong>基础功能已就绪</strong>
+                    <span className="ai-runtime-notice__state">
+                      {aiRuntime.optional ? '可选 AI 引擎尚未配置' : '本地 AI 引擎尚未安装'}
+                    </span>
+                  </div>
+                  <p>{aiRuntime.guidance}</p>
+                </div>
+              ) : null}
               <div className="model-list">
                 {modelPackages.map((modelPackage) => (
                   <label key={modelPackage.id} className="model-row">

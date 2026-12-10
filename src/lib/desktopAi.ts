@@ -60,9 +60,17 @@ export interface DesktopModelPackage {
   languages?: Array<'zh' | 'en' | 'ja' | 'ko'>
 }
 
+export interface DesktopAiRuntimeStatus {
+  ready: boolean
+  optional: boolean
+  summary: string
+  guidance: string
+}
+
 export interface DesktopModelStatus {
   modelRoot: string
   downloading: boolean
+  runtime?: DesktopAiRuntimeStatus
   packages: DesktopModelPackage[]
 }
 

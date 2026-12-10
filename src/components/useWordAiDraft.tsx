@@ -56,6 +56,17 @@ export function useWordAiDraft(options: Options) {
     if (!options.mediaKey) { report('请先载入媒体后再生成 AI 逐字草稿'); return }
     if (!targets.length) { report('没有可处理的歌词行，请先在整行模式确定行时间'); return }
     const bridge = window.shadowtickDesktop!
+    if (typeof bridge.getModelStatus === 'function') {
+      try {
+        const modelStatus = await bridge.getModelStatus()
+        if (modelStatus.runtime && !modelStatus.runtime.ready) {
+          report(`${modelStatus.runtime.summary} · 请在设置中查看启用指引`)
+          return
+        }
+      } catch {
+        // Fallback to direct bridge call if status probe is unavailable.
+      }
+    }
     const queue = structuredClone(targets), media = options.mediaKey, token = Symbol()
     const autoApply = queue.length > 1
     batchRef.current = token; setRunning(true)

@@ -450,8 +450,8 @@ function prepareSofaModel(resources, webContents, modelPackage, progressStart, p
   const sidecar = resolveSidecarCommand()
   if (!fs.existsSync(sidecar.command)) {
     throw new Error(process.platform === 'darwin'
-      ? '未配置 macOS AI 运行时。请提供 SHADOWTICK_AI_PYTHON 或由 Manager 配置兼容的共享 Python。'
-      : '本地 AI 运行时尚未安装。请重新安装 ShadowTick。')
+      ? '可选 AI 引擎尚未配置，基础播放与手动打轴仍可正常使用。如需转换并使用歌声对齐模型，请在 ShadowManager 中配置共享 Python 环境，或配置本机 Python 路径（SHADOWTICK_AI_PYTHON）后重试。'
+      : '本地 AI 引擎尚未安装，请重新安装 ShadowTick 或在 ShadowManager 中修复。')
   }
   const archive = path.join(resources.modelRoot, modelPackage.archive.relativePath)
   const modelEntry = modelPackage.entries.find(({ relativePath }) => relativePath.endsWith('/model.onnx'))
@@ -508,11 +508,32 @@ function prepareSofaModel(resources, webContents, modelPackage, progressStart, p
   })
 }
 
+function getAiRuntimeStatus() {
+  const sidecar = resolveSidecarCommand()
+  const ready = Boolean(sidecar.command && fs.existsSync(sidecar.command))
+  const optional = process.platform === 'darwin'
+  return {
+    ready,
+    optional,
+    summary: ready
+      ? '可选 AI 对齐引擎已就绪'
+      : optional
+        ? '基础功能已就绪 · 可选 AI 引擎尚未配置'
+        : '基础功能已就绪 · 本地 AI 引擎尚未安装',
+    guidance: ready
+      ? ''
+      : optional
+        ? '音视频播放、波形与手动打轴可直接使用。如需启用本地 AI 自动对齐，请在 ShadowManager 中配置共享 Python 环境，或将本机 Python 路径写入 SHADOWTICK_AI_PYTHON 后重启应用。'
+        : '音视频播放与手动打轴可直接使用。如需使用 AI 自动对齐，请重新安装 ShadowTick 或在 ShadowManager 中修复运行环境。',
+  }
+}
+
 function getAiModelStatus() {
   const resources = resolveAiModelResources()
   return {
     modelRoot: resources.modelRoot,
     downloading: Boolean(activeModelDownload),
+    runtime: getAiRuntimeStatus(),
     packages: AI_MODEL_PACKAGES.map((modelPackage) => ({
       id: modelPackage.id,
       name: modelPackage.name,
@@ -720,8 +741,8 @@ async function runAiSidecar(request, webContents, signal) {
   const logPath = getAiLogPath()
   if (!fs.existsSync(sidecar.command)) {
     throw new Error(process.platform === 'darwin'
-      ? '未配置 macOS AI 运行时。请提供 SHADOWTICK_AI_PYTHON 或由 Manager 配置兼容的共享 Python。'
-      : '本地 AI 运行时尚未安装。请重新安装 ShadowTick。')
+      ? '可选 AI 引擎尚未配置，基础播放与手动打轴仍可正常使用。如需启用 AI 自动对齐，请在 ShadowManager 中配置共享 Python 环境，或将本机 Python 路径写入 SHADOWTICK_AI_PYTHON 后重启应用。'
+      : '本地 AI 引擎尚未安装，请重新安装 ShadowTick 或在 ShadowManager 中修复。')
   }
   const {
     resources: aiModels,
@@ -1081,15 +1102,27 @@ function runShadowProbeIfRequested() {
     modelDirOk = false
   }
 
-  const allOk = sidecarOk && ffmpegOk && modelDirOk
+  const sidecarOptional = process.platform === 'darwin'
+  const allOk = (sidecarOptional || sidecarOk) && ffmpegOk && modelDirOk
   emitProbeReport({
     schemaVersion: 1,
     productId: 'shadowtick',
     version,
     ok: allOk,
     checks: [
-      { id: 'ai-sidecar', ok: sidecarOk },
-      { id: 'ffmpeg', ok: ffmpegOk },
+      sidecarOptional
+        ? {
+            id: 'ai-sidecar',
+            ok: true,
+            optionalMissing: !sidecarOk,
+            detail: sidecarOk ? '可选 AI 引擎已就绪' : '基础功能就绪；可选 AI 引擎尚未配置',
+          }
+        : { id: 'ai-sidecar', ok: sidecarOk },
+      {
+        id: 'ffmpeg',
+        ok: ffmpegOk,
+        detail: ffmpegOk ? '基础音视频播放与内置 FFmpeg 就绪' : '内置 FFmpeg 不可用',
+      },
       { id: 'model-dir', ok: modelDirOk },
       { id: 'offline-models', ok: true, optionalMissing: modelsMissing },
     ],

@@ -3889,6 +3889,41 @@ html[data-step-direction="backward"]::view-transition-new(wizard-page) {
   font-variant-numeric: tabular-nums;
 }
 
+.ai-runtime-notice {
+  display: grid;
+  gap: 6px;
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.ai-runtime-notice__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ai-runtime-notice__head strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ai-runtime-notice__state {
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.ai-runtime-notice p {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
 .model-list,
 .about-list {
   border-top: 1px solid var(--border);
