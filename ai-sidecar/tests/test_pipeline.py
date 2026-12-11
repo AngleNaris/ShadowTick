@@ -6,7 +6,39 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from shadowtick_ai.pipeline import _transcribe_words, _transcription_context
+from shadowtick_ai.pipeline import _run_separator, _transcribe_words, _transcription_context
+
+
+class SeparatorPipelineTests(unittest.TestCase):
+    def test_uses_resolved_ffmpeg_instead_of_checking_path_again(self) -> None:
+        converter = SimpleNamespace(converter="ffmpeg")
+        selected = "selected-ffmpeg"
+
+        class FakeSeparator:
+            def __init__(self, **options):
+                self.logger = SimpleNamespace(info=lambda *args: None)
+                self.check_ffmpeg_installed()
+
+            def check_ffmpeg_installed(self):
+                raise AssertionError("the default PATH check must not run")
+
+            def load_model(self, **options):
+                pass
+
+            def separate(self, media):
+                if converter.converter != selected:
+                    raise AssertionError("pydub must use the same FFmpeg")
+                return [str(Path(media).name)]
+
+        with patch.dict(sys.modules, {
+            "audio_separator.separator": SimpleNamespace(Separator=FakeSeparator),
+            "pydub": SimpleNamespace(AudioSegment=converter),
+        }), patch.dict("os.environ", clear=True), patch.object(Path, "is_file", return_value=True):
+            self.assertEqual(
+                _run_separator(Path("vocals.wav"), Path("out"), "model", False, selected),
+                Path("out/vocals.wav"),
+            )
+        self.assertEqual(converter.converter, "ffmpeg")
 
 
 class TranscriptionPipelineTests(unittest.TestCase):

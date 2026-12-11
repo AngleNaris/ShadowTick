@@ -4,7 +4,6 @@ import ctypes
 import json
 import logging
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +12,7 @@ from importlib import metadata
 from pathlib import Path
 from typing import Callable
 
+from .ffmpeg import _resolve_ffmpeg
 from .matching import TimedWord, find_trusted_anchors
 from .sofa import refine_with_sofa
 
@@ -35,19 +35,6 @@ def _progress(
             "message": message,
         }
     )
-
-
-def _resolve_ffmpeg() -> str:
-    shared = os.environ.get("SHADOW_RUNTIME_FFMPEG")
-    if shared and Path(shared).is_absolute() and Path(shared).is_file():
-        return shared
-    configured = os.environ.get("SHADOWTICK_FFMPEG")
-    if configured and Path(configured).is_file():
-        return configured
-    executable = shutil.which("ffmpeg")
-    if not executable:
-        raise RuntimeError("未找到 FFmpeg，无法解码媒体")
-    return executable
 
 
 def _resolve_separator_runtime() -> tuple[str, str]:
@@ -80,8 +67,15 @@ def _run_separator(
     output_dir: Path,
     model_filename: str,
     use_directml: bool,
+    ffmpeg: str,
 ) -> Path:
     from audio_separator.separator import Separator
+    from pydub import AudioSegment
+
+    class BoundSeparator(Separator):
+        def check_ffmpeg_installed(self) -> None:
+            # The sidecar already checked this executable. The default check uses PATH again.
+            self.logger.info("Using ShadowTick FFmpeg: %s", ffmpeg)
 
     separator_options: dict[str, object] = {
         "log_level": logging.WARNING,
@@ -97,11 +91,14 @@ def _run_separator(
             raise RuntimeError(f"离线人声分离模型目录不存在：{model_dir}")
         separator_options["model_file_dir"] = str(model_dir)
 
-    separator = Separator(
-        **separator_options,
-    )
-    separator.load_model(model_filename=model_filename)
-    outputs = separator.separate(str(media_path))
+    original_converter = AudioSegment.converter
+    AudioSegment.converter = ffmpeg
+    try:
+        separator = BoundSeparator(**separator_options)
+        separator.load_model(model_filename=model_filename)
+        outputs = separator.separate(str(media_path))
+    finally:
+        AudioSegment.converter = original_converter
     candidates = [
         output_dir / output
         for output in outputs
@@ -119,6 +116,7 @@ def _separate_vocals(
     media_path: Path,
     output_dir: Path,
     separator_runtime: str,
+    ffmpeg: str,
 ) -> tuple[Path, list[str], str]:
     warnings: list[str] = []
     configured_model = os.environ.get("SHADOWTICK_SEPARATOR_MODEL")
@@ -131,6 +129,7 @@ def _separate_vocals(
                 output_dir,
                 primary_model,
                 use_directml,
+                ffmpeg,
             ),
             warnings,
             primary_model,
@@ -147,6 +146,7 @@ def _separate_vocals(
                         output_dir,
                         CPU_SEPARATOR_MODEL,
                         False,
+                        ffmpeg,
                     ),
                     warnings,
                     CPU_SEPARATOR_MODEL,
@@ -606,6 +606,7 @@ def align_request(request: dict, emit: Emitter) -> dict:
                 media_path,
                 work_dir,
                 separator_runtime,
+                ffmpeg,
             )
         except Exception as error:
             raise RuntimeError(f"人声分离阶段失败：{error}") from error

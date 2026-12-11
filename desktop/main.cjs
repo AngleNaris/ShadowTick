@@ -4,6 +4,7 @@ const crypto = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 const readline = require('node:readline')
+const { resolveDesktopFfmpeg } = require('./ffmpeg.cjs')
 const {
   LATEST_RELEASE_API,
   RELEASES_URL,
@@ -1009,15 +1010,10 @@ function runShadowProbeIfRequested() {
   const sidecar = resolveSidecarCommand()
   const sidecarOk = Boolean(sidecar.command && fs.existsSync(sidecar.command))
 
-  const shared = process.env.SHADOW_RUNTIME_FFMPEG
-  const ffmpegCmd = shared && path.isAbsolute(shared) && fs.statSync(shared, {throwIfNoEntry:false})?.isFile()
-    ? shared : process.env.SHADOWTICK_FFMPEG || 'ffmpeg'
-  const ffRes = spawnSync(ffmpegCmd, ['-version'], {
-    windowsHide: true,
-    stdio: 'pipe',
-    timeout: 10_000,
-  })
-  const ffmpegOk = !ffRes.error && ffRes.status === 0
+  const ffmpegOk = Boolean(resolveDesktopFfmpeg({
+    cwd: sidecar.cwd || path.dirname(sidecar.command),
+    bundleRoots: app.isPackaged ? [process.resourcesPath] : [path.join(projectRoot, 'build'), projectRoot],
+  }))
 
   let modelDirOk = false
   let modelsMissing = false

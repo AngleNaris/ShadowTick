@@ -160,7 +160,7 @@ def align_word_request(request: dict, emit) -> dict:
 
         check_audio(clip)
         separator_runtime, _ = _resolve_separator_runtime()
-        vocal, warnings, _ = _separate_vocals(clip, work / "vocals", separator_runtime)
+        vocal, warnings, _ = _separate_vocals(clip, work / "vocals", separator_runtime, ffmpeg)
         runtime = {}
         for index, (line, units, groups, language, root, model, dictionary, g2p) in enumerate(prepared):
             _progress(emit, request_id, 48 + round(49 * index / len(prepared)),

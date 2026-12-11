@@ -12,6 +12,7 @@
     "test:word-timing": "node --experimental-strip-types scripts/check-word-timing.mjs",
     "test:timing-conflicts": "node --experimental-strip-types scripts/check-timing-conflicts.mjs",
     "test:desktop-update": "node scripts/check-desktop-update.cjs",
+    "test:desktop-ffmpeg": "node scripts/check-desktop-ffmpeg.cjs",
     "preview": "vite preview",
     "desktop:open": "node scripts/open-desktop.cjs",
     "desktop:start": "npm run build && electron .",

@@ -6,6 +6,7 @@ import traceback
 
 from pathlib import Path
 
+from .ffmpeg import _resolve_ffmpeg
 from .pipeline import _transcribe_words, align_request
 
 
@@ -55,6 +56,14 @@ def run_whisper_worker() -> None:
 
 
 def main() -> None:
+    if "--check-ffmpeg" in sys.argv:
+        try:
+            emit({"type": "result", "ffmpegPath": _resolve_ffmpeg()})
+        except RuntimeError as error:
+            emit({"type": "error", "message": str(error)})
+            raise SystemExit(1) from error
+        return
+
     if "--whisper-worker" in sys.argv:
         run_whisper_worker()
         return
