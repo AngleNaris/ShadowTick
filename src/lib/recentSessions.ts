@@ -21,7 +21,7 @@ export interface StoredSession {
   playbackRate: number
   mediaName: string
   mediaKind: 'audio' | 'video'
-  mediaBlob: Blob
+  mediaBlob: Blob | null
   mediaPath?: string
   waveform: WaveformChannels | number[]
   spectrum?: number[][]

@@ -1,6 +1,17 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron')
 
 contextBridge.exposeInMainWorld('shadowtickDesktop', {
+  onFlushRequest(flush) {
+    const handle = async (_event, id) => {
+      let saved = false
+      try { saved = await flush() } finally { ipcRenderer.send('app:flushed', id, saved) }
+    }
+    ipcRenderer.on('app:flush', handle)
+    return () => ipcRenderer.removeListener('app:flush', handle)
+  },
+  decodePreview: (id, file, seconds) => ipcRenderer.invoke('media:decode', id, file, seconds),
+  cancelPreview: id => ipcRenderer.invoke('media:cancel', id),
+  cancelModelDownload: () => ipcRenderer.invoke('ai:cancel-download'),
   getPathForFile(file) {
     return webUtils.getPathForFile(file)
   },

@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import textgrid
 
-from shadowtick_ai.word_alignment import align_word_request, read_word_intervals, validate_word_request, validate_word_lines, word_language
+from shadowtick_ai.word_alignment import _check_audio, align_word_request, read_word_intervals, validate_word_request, validate_word_lines, word_language
 from shadowtick_ai.sofa import _run_sofa_inference
 
 
@@ -63,6 +63,13 @@ class WordAlignmentTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '发音词典无法处理「INTERSTICE」'):
                     align_word_request(request, lambda event: None)
                 infer.assert_not_called()
+
+    def test_audio_check_reads_bounded_blocks_and_stops_at_first_sound(self):
+        with patch("shadowtick_ai.word_alignment.wave.open") as opened:
+            audio = opened.return_value.__enter__.return_value
+            audio.readframes.side_effect = [b"\0\0" * 32_768, b"\x20\0", AssertionError("read past sound")]
+            _check_audio(Path("中文 路径.wav"))
+            self.assertEqual([item.args for item in audio.readframes.call_args_list], [(32_768,), (32_768,)])
 
     def test_silence_does_not_run_inference(self):
         with tempfile.TemporaryDirectory() as temp:

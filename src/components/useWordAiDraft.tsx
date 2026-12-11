@@ -5,6 +5,7 @@ import { hasDesktopAi } from '../lib/desktopAi'
 import { mergeAiWordDraft, splitLyricWords, wordTimingStatus } from '../lib/wordTiming'
 import type { LyricLine, LyricWord } from '../types'
 
+const stopping = Symbol()
 type Candidate = { base: LyricLine; media: string; versions: LyricWord[][]; index: number; preview: boolean }
 interface Options {
   lines: LyricLine[]; selected?: LyricLine; mediaKey: string; mediaPath: string; durationMs: number
@@ -72,8 +73,10 @@ export function useWordAiDraft(options: Options) {
       if (JSON.stringify(current) !== JSON.stringify(base)) { failures.push(`「${base.text}」：内容已改变，未应用`); return }
       try {
         const words = mergeAiWordDraft(base, row.words, replace)
-        if (autoApply) latestRef.current.onChangeBatch([{ id: base.id, words }])
-        else setCandidates(previous => [...previous.filter(c => c.base.id !== base.id), { base, media, versions: [words], index: 0, preview: true }])
+        if (autoApply) {
+          latestRef.current.onChangeBatch([{ id: base.id, words }])
+          setCandidates(previous => previous.filter(c => c.base.id !== base.id))
+        } else setCandidates(previous => [...previous.filter(c => c.base.id !== base.id), { base, media, versions: [words], index: 0, preview: true }])
         successes++
       } catch (error) {
         failures.push(`「${base.text}」：${error instanceof Error ? error.message : String(error)}`)
@@ -102,9 +105,10 @@ export function useWordAiDraft(options: Options) {
         if (!received.has(failure.id)) { received.add(failure.id); failures.push(`${failure.id}：${failure.error}`) }
       }
       for (const base of queue) if (!received.has(base.id)) failures.push(`「${base.text}」：没有返回结果`)
-      if (batchRef.current === token) report(autoApply
+      const summary = autoApply
         ? `AI 逐字 ${successes}/${queue.length} 行已生成并逐行应用${failures.length ? `；失败 ${failures.length} 行 · ${failures[0]}` : ''}`
-        : successes ? 'AI 草稿已生成，尚未应用；请确认后应用' : `AI 逐字失败 · ${failures[0] || '没有返回有效字点'}`)
+        : successes ? 'AI 草稿已生成，尚未应用；请确认后应用' : `AI 逐字失败 · ${failures[0] || '没有返回有效字点'}`
+      if (batchRef.current === token) report(result.warnings?.length ? `${summary} · ${result.warnings[0]}` : summary)
     } catch (error) {
       if (batchRef.current === token) report(`AI 逐字失败 · ${error instanceof Error ? error.message : String(error)}`)
     } finally {
@@ -112,11 +116,20 @@ export function useWordAiDraft(options: Options) {
       if (batchRef.current === token) { batchRef.current = null; requestRef.current = null; setRunning(false) }
     }
   }
-  const cancel = () => {
-    batchRef.current = null
-    const id = requestRef.current; requestRef.current = null; setRunning(false)
-    if (id) void window.shadowtickDesktop?.cancelAlignment(id).catch(error => report(`取消推理失败 · ${String(error)}`))
-    report('已停止生成；已完成的批量结果保留，未完成行已停止')
+  const cancel = async () => {
+    const id = requestRef.current
+    if (!batchRef.current || batchRef.current === stopping) return
+    batchRef.current = stopping
+    requestRef.current = null
+    report('正在停止生成')
+    try {
+      if (id) await window.shadowtickDesktop?.cancelAlignment(id)
+      if (batchRef.current === stopping) report('已停止生成，已完成的批量结果保留')
+    } catch (error) {
+      if (batchRef.current === stopping) report(`取消推理失败 · ${String(error)}`)
+    } finally {
+      if (batchRef.current === stopping) { batchRef.current = null; setRunning(false) }
+    }
   }
   const update = (change: (c: Candidate) => Candidate) => setCandidates(previous => previous.map(c => c.base.id === selected?.id ? change(c) : c))
   const onChange = (id: string, words: LyricWord[]) => {
@@ -134,7 +147,7 @@ export function useWordAiDraft(options: Options) {
   const currentTargets = selected && eligible.includes(selected) ? [selected] : []
   const canApply = candidates.some(usable)
   const progress = status.match(/AI 逐字 (\d+\/\d+)/)?.[1]
-  const label = running ? `生成中${progress ? ` ${progress}` : ''}`
+  const label = batchRef.current === stopping ? '正在停止' : running ? `生成中${progress ? ` ${progress}` : ''}`
     : candidate && !stale ? '重新生成'
     : stale ? '重新生成' : /失败|没有可处理|没有可应用|需要桌面端|请先|未关联/.test(status) ? '重试 AI'
     : status.startsWith('已应用') ? '已应用' : status.startsWith('已停止') ? '已取消'
@@ -163,7 +176,7 @@ export function useWordAiDraft(options: Options) {
       </>}
     </ContextMenu>
   </>
-  return { controls, showing, status: stale ? 'AI 草稿基于旧内容，请重新生成；原字点保留' : status,
+  return { controls, showing, status: stale && !running && !status.startsWith('已停止') ? 'AI 草稿基于旧内容，请重新生成；原字点保留' : status,
     line: showing ? { ...selected!, words } : selected, onChange,
     undo: () => update(c => ({ ...c, index: Math.max(0, c.index - 1) })),
     redo: () => update(c => ({ ...c, index: Math.min(c.versions.length - 1, c.index + 1) })),

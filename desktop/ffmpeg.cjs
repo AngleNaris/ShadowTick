@@ -50,7 +50,7 @@ function isFfmpeg(file, cwd, env) {
   return !probe.error && probe.status === 0 && /^ffmpeg version /im.test(probe.stdout + '\n' + probe.stderr)
 }
 
-// Mirror the sidecar's priority here so installation self-tests don't have to unpack the one-file AI engine.
+// Resolve the expected path independently for comparison with the packaged engine.
 function resolveDesktopFfmpeg({ cwd, bundleRoots, env = process.env }, probe = isFfmpeg) {
   const seen = new Set()
   for (const candidate of candidates(env, bundleRoots)) {

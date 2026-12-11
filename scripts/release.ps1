@@ -51,11 +51,8 @@ if ([string]::IsNullOrWhiteSpace($ShadowPackExe)) {
 }
 
 if ([string]::IsNullOrWhiteSpace($SidecarExe)) {
-    $sidecarCandidates = @(
-        (Join-Path $RepoRoot 'build\ai-sidecar\shadowtick-ai.exe'),
-        'C:\_MY_WORK\ShadowLrc\build\ai-sidecar\shadowtick-ai.exe'
-    )
-    $SidecarExe = ($sidecarCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1)
+    if ($AppOnly -and $Target -ne 'standalone' -and -not $DryRun) { throw 'AppOnly 请指定保留的 -SidecarExe 及其相邻清单' }
+    $SidecarExe = Join-Path $RepoRoot 'build\ai-sidecar\shadowtick-ai.exe'
 }
 
 if ([string]::IsNullOrWhiteSpace($FfmpegExe)) {
@@ -110,6 +107,10 @@ if ($Target -in @('standalone', 'all')) {
         if (-not (Test-Path -LiteralPath $localSidecar -PathType Leaf)) {
             throw "独立安装器需要仓库内存在 build\ai-sidecar\shadowtick-ai.exe（在主仓库运行或先 npm run ai:bundle）"
         }
+        & node (Join-Path $PSScriptRoot 'ai-artifact.cjs') verify $localSidecar
+        if ($LASTEXITCODE -ne 0) { throw '独立安装器的 AI 引擎清单校验失败' }
+        & node (Join-Path $PSScriptRoot '..\desktop\runtime-check.cjs') $localSidecar $FfmpegExe
+        if ($LASTEXITCODE -ne 0) { throw '独立安装器的 AI 引擎自检失败，请检查 FFmpeg 并重建 ai:bundle' }
         if ($OfflineBundle) {
             & (Join-Path $PSScriptRoot 'build-offline-release.ps1')
             if ($LASTEXITCODE -ne 0) { throw "build-offline-release.ps1 失败 (exit=$LASTEXITCODE)" }

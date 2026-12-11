@@ -52,4 +52,4 @@ try {
 } finally {
   fs.rmSync(cwd, { recursive: true })
 }
-console.log('Desktop self-test checks override, shared runtime, registry, bundled and PATH FFmpeg without starting the AI engine')
+console.log('Desktop FFmpeg lookup checks override, shared runtime, registry, bundled and PATH')

@@ -1534,6 +1534,24 @@ select,
   justify-content: flex-end;
 }
 
+.project-notice {
+  position: fixed;
+  inset-inline: 12px;
+  bottom: 68px;
+  z-index: 100;
+  margin-inline: auto;
+  width: fit-content;
+  max-width: min(640px, 90vw);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  overflow-wrap: anywhere;
+}
+
 .visually-hidden {
   position: absolute !important;
   width: 1px !important;

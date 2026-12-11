@@ -5,9 +5,10 @@ import os from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
-import { parseImportedFile } from '../src/lib/parsers.ts'
+import { detectLyricsTextFormat, parseImportedFile } from '../src/lib/parsers.ts'
 import { validateLines, buildLrc, buildSrt, buildAss } from '../src/lib/exporters.ts'
 
+import { runJsonChild } from '../desktop/sidecar.cjs'
 import {editWords, wordHelp} from './agent-words.mjs'
 
 const usage = {
@@ -16,7 +17,7 @@ const usage = {
   import: 'import LYRICS_FILE   Read plain text, LRC, SRT or ASS and return editable lyric lines.',
   edit: 'edit JSON_FILE PATCH_FILE   Apply ordered edits to lyric lines. Each patch is {index,deleteCount,lines:[...]} (zero-based). Use - for one input. Output can be piped into validate or export.',
   validate: 'validate JSON_FILE|-   Check a JSON array of edited lyric lines.',
-  export: 'export lrc|srt|ass JSON_FILE|- [OFFSET_MS]   Return formatted subtitles as data.text.',
+  export: 'export lrc|srt|ass JSON_FILE|- [OFFSET_MS]   Return formatted subtitles as data.text. Plain imports have timed:false. Set timed:true after timing the line.',
   align: 'align REQUEST.json|-   Run the AI sidecar with a prepared media request and installed models. Set SHADOWTICK_AI_EXECUTABLE for a managed sidecar.',
 }
 const read = file => fs.readFileSync(file === '-' ? 0 : file, 'utf8').replace(/^\uFEFF/, '')
@@ -45,7 +46,7 @@ function modelEnvironment() {
   }
   return env
 }
-function execute([command, ...args]) {
+async function execute([command, ...args]) {
   if (command === 'models') {
     const [action,...ids] = args
     if (!(action === 'list' && !ids.length || ['verify','install'].includes(action) && ids.length)) invalid(usage.models)
@@ -88,7 +89,14 @@ function execute([command, ...args]) {
     if (errors.length) invalid(errors.join('\n'))
     return lines
   }
-  if (command === 'import' && args.length === 1) return parseImportedFile(args[0],read(args[0]))
+  if (command === 'import' && args.length === 1) {
+    const text = read(args[0])
+    const lines = parseImportedFile(args[0], text)
+    if (!/\.(lrc|srt|ass|ssa)$/i.test(args[0]) && detectLyricsTextFormat(text) === 'plain') {
+      return lines.map(line => ({ ...line, timed: false }))
+    }
+    return lines
+  }
   if (command === 'align' && args.length === 1) {
     const request = JSON.parse(read(args[0]))
     if (typeof request?.mediaPath !== 'string' || !request.mediaPath) invalid('mediaPath is required')
@@ -97,21 +105,22 @@ function execute([command, ...args]) {
     const dir = path.dirname(fileURLToPath(import.meta.url))
     const packagedSource = path.join(dir, 'ai-source')
     const source = fs.existsSync(packagedSource) ? packagedSource : path.resolve(dir,'../../ai-sidecar')
-    const shared = createRequire(import.meta.url)('./shared-ai.cjs').sharedAi(source)
-    const executable = shared?.command || process.env.SHADOWTICK_AI_EXECUTABLE || path.join(dir,'ai-sidecar','shadowtick-ai.exe')
-    const result = spawnSync(executable, shared?.args || [], {cwd:shared?.cwd,env:modelEnvironment(),input: JSON.stringify({...request,command:'align'})+'\n',encoding:'utf8',windowsHide:true,maxBuffer:64*1024*1024})
-    if (result.error) throw result.error
-    // Some inference libraries write initialization logs to stdout alongside JSONL.
-    let final
-    for (const line of result.stdout.split(/\r?\n/)) {
-      if (!line.trimStart().startsWith('{')) continue
-      try {
-        const event = JSON.parse(line)
-        if (event.type === 'result' || event.type === 'error') final = event
-      } catch { /* Third-party diagnostics may also contain braces. */ }
+    const controller = new AbortController()
+    const cancel = () => controller.abort()
+    process.once('SIGINT', cancel)
+    process.once('SIGTERM', cancel)
+    try {
+      const shared = await createRequire(import.meta.url)('./shared-ai.cjs').sharedAi(source, request.mode, controller.signal)
+      const command = shared?.command || process.env.SHADOWTICK_AI_EXECUTABLE || path.join(dir, 'ai-sidecar', 'shadowtick-ai.exe')
+      return await runJsonChild({
+        command, args: shared?.args ?? [], cwd: shared?.cwd, env: modelEnvironment(),
+        input: { ...request, command: 'align' }, requestId: request.requestId,
+        active: new Map(), signal: controller.signal, timeoutMs: 4 * 60 * 60_000, stallMs: 45 * 60_000,
+      })
+    } finally {
+      process.off('SIGINT', cancel)
+      process.off('SIGTERM', cancel)
     }
-    if (result.status !== 0 || final?.type !== 'result') throw Error(final?.message || result.stderr.trim().slice(-2000) || 'AI alignment failed')
-    return final
   }
   if (command === 'validate' && args.length === 1 || command === 'export' && [2,3].includes(args.length)) {
     const exporting = command === 'export'
@@ -119,6 +128,8 @@ function execute([command, ...args]) {
     const checks = validateLines(lines)
     if (checks.errors.length) invalid(checks.errors.join('\n'))
     if (!exporting) return checks
+    if (!lines.length || lines.some(line => line.timed === false)) invalid('Time every lyric before exporting')
+    if (lines.some((line, i) => i > 0 && line.startMs < lines[i - 1].endMs)) invalid('Overlapping lyric times')
     const writers = {lrc:buildLrc,srt:buildSrt,ass:buildAss}
     const offset = Number(args[2] ?? 0)
     if (!Object.hasOwn(writers,args[0]) || !Number.isFinite(offset)) invalid(usage.export)
@@ -133,7 +144,7 @@ if (!args.length || args.includes('--help') || args[0] === 'help') {
 } else if (args.length === 1 && args[0] === '--version') {
   console.log(__VERSION__)
 } else {
-  try { console.log(JSON.stringify({schemaVersion:1,ok:true,data:execute(args)})) }
+  try { console.log(JSON.stringify({schemaVersion:1,ok:true,data:await execute(args)})) }
   catch (e) {
     const exit = e.exit || (e instanceof SyntaxError ? 2 : 1)
     console.error(JSON.stringify({schemaVersion:1,ok:false,error:{code:exit===2?'INVALID_INPUT':'OPERATION_FAILED',message:e.message}}))

@@ -125,13 +125,12 @@ FFmpeg 解码
 
 ## 自己构建
 
-准备 Node.js 18+、Python 3.11 和 FFmpeg。安装依赖并验证前端与核心逻辑：
+本地回归使用 Node.js 24、Python 3.11 和 FFmpeg。安装依赖后执行以下命令。
 
 ```powershell
 npm install
 npm run build
-npm run test:timing-conflicts
-npm run test:media-analysis
+npm test
 ```
 
 安装隔离的 AI 环境并构建 Windows 安装包：
@@ -143,6 +142,10 @@ npm run desktop:dist
 
 `desktop:dist` 会构建前端、CUDA 运行时和 Python sidecar，然后在 `release/` 中生成 NSIS 安装包。模型始终由用户在设置界面主动下载，不会写入普通安装包。
 
+`npm run ai:bundle` 在引擎旁生成 `shadowtick-ai.exe.json`，记录提交、构建输入和 SHA-256。打包前请先提交 AI 源码及构建脚本的改动。完整打包要求清单对应当前提交。仅更新 Manager 应用时，用 `-AppOnly -SidecarExe <保留的引擎路径>` 指定带清单的原引擎，源码和构建脚本必须一致。打包自检会实际启动引擎验证 FFmpeg，首次解包可能需要几分钟。
+
+浏览器回归使用 `npm run test:browser -- <Playwright 包目录> [Chromium 可执行文件]`。Python 回归在已安装 AI 依赖和离线发音数据的环境中，从 `ai-sidecar` 运行 `python -m unittest discover -s tests -v`。
+
 ## 许可
 
 本仓库目前没有声明项目级开源许可证。第三方组件保留各自的许可证与版权声明。
@@ -152,6 +155,8 @@ npm run desktop:dist
 ### Agent 命令行
 
 运行 `npm run build` 后，用 `node build/agent/shadowtick-cli.mjs --help` 查看全部命令。Windows 应用包使用 `resources/shadowtick-cli.cmd`。将 `import song.lrc` 的 JSON 结果送入 `edit - patch.json`，编辑结果可直接送入 `export srt -`。edit 的补丁是按顺序执行的数组，每项含零基行号 index、删除行数 deleteCount 和替换行数组 lines。
+
+纯文本导入的行带有 `timed: false`。逐行设置实际起止时间并把 `timed` 改为 `true` 后才可导出。空列表、未打轴行和重叠时间会阻止导出。
 
 `align request.json` 使用已安装的模型。逐字请求示例见下方，mediaPath 相对于执行命令的目录。使用 `SHADOWTICK_AI_MODEL_ROOT` 可显式选择安装目录。
 

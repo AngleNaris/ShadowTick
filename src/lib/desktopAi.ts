@@ -56,8 +56,10 @@ export interface DesktopModelPackage {
   description: string
   size: number
   ready: boolean
+  verified?: boolean
+  corrupt?: boolean
   required: boolean
-  languages?: Array<'zh' | 'en' | 'ja' | 'ko'>
+  languages?: ReadonlyArray<'zh' | 'en' | 'ja' | 'ko'>
 }
 
 export interface DesktopModelStatus {
@@ -73,6 +75,10 @@ export interface DesktopModelProgress {
 }
 
 interface ShadowtickDesktopBridge {
+  onFlushRequest: (flush: () => Promise<boolean>) => () => void
+  decodePreview: (id: string, path: string, seconds: number) => Promise<{ samples: Float32Array; sampleRate: number }>
+  cancelPreview: (id: string) => Promise<void>
+  cancelModelDownload: () => Promise<void>
   getPathForFile: (file: File) => string
   selectMediaFile: () => Promise<string>
   getAppInfo: () => Promise<DesktopAppInfo>

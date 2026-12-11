@@ -5,7 +5,7 @@ const vm = require('node:vm')
 const path = require('node:path')
 const os = require('node:os')
 const source = fs.readFileSync(path.join(__dirname, '../desktop/main.cjs'), 'utf8')
-const context = { fs, crypto, path, verifiedModelPackages: new Map(), inspectModelPackage: () => ({ invalid: [], signature: 'v1' }) }
+const context = { fs, crypto, path, verifiedModelPackages: new Map(), corruptPackages: new Map(), inspectModelPackage: () => ({ invalid: [], signature: 'v1' }) }
 vm.createContext(context)
 vm.runInContext(source.slice(source.indexOf('async function hashFile('), source.indexOf('async function downloadModelFile(')), context)
 ;(async () => {

@@ -7,6 +7,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build && node scripts/build-agent.mjs",
+    "test": "node scripts/check-all.mjs",
+    "test:browser": "node scripts/check-performance-browser.mjs",
     "test:media-analysis": "node --experimental-strip-types scripts/check-media-analysis.mjs",
     "test:word-ai-bridge": "node scripts/check-word-ai-bridge.cjs",
     "test:word-timing": "node --experimental-strip-types scripts/check-word-timing.mjs",

@@ -702,8 +702,8 @@ def align_request(request: dict, emit: Emitter) -> dict:
 
         _progress(emit, request_id, 98, "正在整理 AI 对齐草稿…")
         separator_backend = (
-            "bs-roformer"
-            if "roformer" in used_separator_model.lower()
+            "original-mix" if used_separator_model == "原始混音" else
+            "bs-roformer" if "roformer" in used_separator_model.lower()
             else "mdx-vocal"
         )
         backend_parts = [

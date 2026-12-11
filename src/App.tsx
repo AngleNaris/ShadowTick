@@ -1,3 +1,4 @@
+import { analysisNeedsStreaming, checkedLines, createSaveQueue, exportIssue, isWorkspaceKeyTarget } from './lib/projectState'
 import { KaraokePreview } from './components/KaraokePreview'
 import { playbackLineAt } from './lib/playbackClock'
 import {
@@ -61,7 +62,7 @@ import {
   getRecentSession,
   listRecentSessions,
   saveRecentSession,
-  type RecentSessionSummary,
+  type RecentSessionSummary, type StoredSession,
 } from './lib/recentSessions'
 import {
   getDesktopMediaPath,
@@ -166,13 +167,6 @@ interface EditSnapshot {
   rejectedOverlapIds: string[]
 }
 
-interface AiAlignmentResult {
-  id: string
-  startMs: number
-  endMs: number
-  confidence: number
-}
-
 const createEditSnapshot = (
   lines: LyricLine[],
   timedIds: Set<string>,
@@ -216,29 +210,77 @@ const normalizeStoredWaveform = (value: unknown): WaveformChannels => {
     .filter((channel) => channel.length)
 }
 
+const readDuration = (file: Blob, signal: AbortSignal) => new Promise<number>((resolve, reject) => {
+  const probe = document.createElement('audio')
+  const url = URL.createObjectURL(file)
+  const done = (duration = 0) => {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', abort)
+    probe.onloadedmetadata = probe.onerror = null
+    probe.removeAttribute('src')
+    probe.load()
+    URL.revokeObjectURL(url)
+    if (signal.aborted) reject(signal.reason)
+    else resolve(duration)
+  }
+  const abort = () => done()
+  const timer = setTimeout(abort, 15000)
+  signal.addEventListener('abort', abort, { once: true })
+  probe.preload = 'metadata'
+  probe.onloadedmetadata = () => done(probe.duration)
+  probe.onerror = abort
+  probe.src = url
+})
+
+let decodeQueue = Promise.resolve()
+async function decodeSmallFile(file: Blob, signal: AbortSignal) {
+  const previous = decodeQueue
+  let finish!: () => void
+  decodeQueue = new Promise(resolve => { finish = resolve })
+  await previous
+  try {
+    signal.throwIfAborted()
+    const bytes = await file.arrayBuffer()
+    signal.throwIfAborted()
+    const context = new AudioContext({ sampleRate: 32000 })
+    try {
+      const buffer = await context.decodeAudioData(bytes)
+      signal.throwIfAborted()
+      if (buffer.duration > 610) throw new Error('媒体时长超出预期')
+      const channels = Array.from({ length: Math.min(2, buffer.numberOfChannels) },
+        (_, index) => new Float32Array(buffer.getChannelData(index)))
+      return { channels, sampleRate: buffer.sampleRate }
+    } finally { await context.close() }
+  } finally { finish() }
+}
+
+async function decodeMedia(file: Blob, path: string, signal: AbortSignal) {
+  signal.throwIfAborted()
+  const seconds = await readDuration(file, signal)
+  signal.throwIfAborted()
+  if (!analysisNeedsStreaming(file.size, seconds)) return decodeSmallFile(file, signal)
+  const bridge = window.shadowtickDesktop
+  if (!path || !bridge?.decodePreview) throw new Error('大文件请在桌面端重新关联媒体后分析')
+  const id = crypto.randomUUID()
+  const cancel = () => { void bridge.cancelPreview(id).catch(() => {}) }
+  signal.addEventListener('abort', cancel, { once: true })
+  try {
+    const { samples, sampleRate } = await bridge.decodePreview(id, path, seconds)
+    signal.throwIfAborted()
+    return { channels: [samples], sampleRate }
+  } finally { signal.removeEventListener('abort', cancel) }
+}
+
 const extractMediaAnalysis = async (
   file: Blob,
-  signal?: AbortSignal,
+  path: string,
+  signal: AbortSignal,
   waveformBins = 32_768,
   spectrumColumns = 6_144,
   spectrumBands = 112,
 ) => {
-  const context = new AudioContext()
-  let channels: Float32Array[]
-  let sampleRate = 0
-  try {
-    const buffer = await context.decodeAudioData(await file.arrayBuffer())
-    const channelCount = Math.min(2, buffer.numberOfChannels)
-    channels = Array.from(
-      { length: channelCount },
-      (_, index) => new Float32Array(buffer.getChannelData(index)),
-    )
-    sampleRate = buffer.sampleRate
-  } finally {
-    void context.close()
-  }
-
-  if (signal?.aborted) throw new DOMException('波形分析已取消', 'AbortError')
+  const { channels, sampleRate } = await decodeMedia(file, path, signal)
+  signal.throwIfAborted()
   const worker = new Worker(
     new URL('./media-analysis.worker.ts', import.meta.url),
     { type: 'module' },
@@ -877,6 +919,13 @@ function MemoLyricRow(props: Parameters<typeof LyricRow>[0]) {
   return <MemoLyricRowContent {...props} {...handlers} />
 }
 
+// Preserve draft state while the hidden word editor sits out line playback ticks.
+const PlaybackWordEditor = memo(WordTimingEditor, (a, b) =>
+  !a.active && !b.active && a.playing && b.playing &&
+  a.lines === b.lines && a.timedIds === b.timedIds && a.selectedId === b.selectedId &&
+  a.mediaKey === b.mediaKey && a.mediaPath === b.mediaPath,
+)
+
 function App() {
   const [currentStep, setCurrentStep] = useState<WorkStep>(1)
   const [wordBusy, setWordBusy] = useState(false)
@@ -893,6 +942,11 @@ function App() {
   const [currentTimeMs, setCurrentTimeMs] = useState(0)
   const [playbackLineId, setPlaybackLineId] = useState<string | undefined>()
   const [durationMs, setDurationMs] = useState(DEFAULT_DURATION_MS)
+  const [confirmedDuration, setConfirmedDuration] = useState<number>()
+  const [problem, setProblem] = useState('')
+  const switchToken = useRef(0)
+  const [stoppingRecognition, setStoppingRecognition] = useState(false)
+  const draftSource = useRef<string | null>(null)
   const [isPlaying, setIsPlaying] = useState(false)
   const [isScrubbing, setIsScrubbing] = useState(false)
   const [playbackRate, setPlaybackRate] = useState(1)
@@ -992,11 +1046,7 @@ function App() {
   if (lyricContextMenu) lastLyricContextMenuRef.current = lyricContextMenu
 
   useEffect(() => {
-    const validTimedIds = retainValidTimedIds(
-      lines,
-      timedIds,
-      mediaName ? durationMs : undefined,
-    )
+    const validTimedIds = retainValidTimedIds(lines, timedIds)
     if (
       validTimedIds.size !== timedIds.size ||
       [...validTimedIds].some((id) => !timedIds.has(id))
@@ -1010,7 +1060,7 @@ function App() {
     ) {
       setRejectedOverlapIds(conflicts)
     }
-  }, [durationMs, lines, mediaName, rejectedOverlapIds, timedIds])
+  }, [lines, rejectedOverlapIds, timedIds])
 
   useEffect(() => {
     const bridge = window.shadowtickDesktop
@@ -1029,6 +1079,9 @@ function App() {
   useEffect(
     () => () => {
       mediaAnalysisAbortRef.current?.abort()
+      const id = activeRecognitionRequestRef.current
+      activeRecognitionRequestRef.current = null
+      if (id) void window.shadowtickDesktop?.cancelAlignment(id).catch(() => {})
     },
     [],
   )
@@ -1036,6 +1089,7 @@ function App() {
   const changeStep = useCallback(
     (nextStep: WorkStep) => {
       if (nextStep === currentStep) return
+      if (mediaKind === 'video') { mediaRef.current?.pause(); setIsPlaying(false) }
       const root = document.documentElement
       const direction = nextStep > currentStep ? 'forward' : 'backward'
       const viewTransitionDocument = document as ViewTransitionDocument
@@ -1057,7 +1111,7 @@ function App() {
         delete root.dataset.stepDirection
       })
     },
-    [currentStep],
+    [currentStep, mediaKind],
   )
 
   const updateHistoryAvailability = useCallback(() => {
@@ -1181,9 +1235,9 @@ function App() {
           ({ line }) =>
             timedIds.has(line.id) &&
             !rejectedOverlapIds.has(line.id) &&
-            isValidTimingRange(line),
+            isValidTimingRange(line, confirmedDuration),
         ),
-    [lines, rejectedOverlapIds, timedIds],
+    [lines, rejectedOverlapIds, timedIds, confirmedDuration],
   )
   const pasteLineNumbers = useMemo(
     () =>
@@ -1241,7 +1295,12 @@ function App() {
     () => attenuateNonVocalSpectrum(spectrum),
     [spectrum],
   )
-  const validation = useMemo(() => validateLines(lines), [lines])
+  const validation = useMemo(() => {
+    const result = validateLines(lines)
+    const issue = exportIssue(lines, timedIds, rejectedOverlapIds, confirmedDuration)
+    if (issue) result.errors.unshift(issue)
+    return result
+  }, [lines, timedIds, rejectedOverlapIds, confirmedDuration])
   useEffect(() => {
     if (mediaUrl && isPlaying) return
     const nextLineId = playbackLineAt(timedLines, currentTimeMs)
@@ -1253,16 +1312,7 @@ function App() {
     () => new Set(rejectedOverlapIds),
     [rejectedOverlapIds],
   )
-  const timedLineCount = useMemo(
-    () =>
-      lines.filter(
-        (line) =>
-          timedIds.has(line.id) &&
-          !rejectedOverlapIds.has(line.id) &&
-          isValidTimingRange(line),
-      ).length,
-    [lines, rejectedOverlapIds, timedIds],
-  )
+  const timedLineCount = timedLines.length
 
   const setSelected = useCallback((id: string, syncPlayback = true) => {
     selectionSeekSkipRef.current = syncPlayback ? null : id
@@ -1329,7 +1379,7 @@ function App() {
       if (changesTime) {
         setTimedIds((previous) => {
           const next = new Set(previous)
-          if (updated && isValidTimingRange(updated)) next.add(id)
+          if (updated && isValidTimingRange(updated, confirmedDuration)) next.add(id)
           else next.delete(id)
           return next
         })
@@ -1340,7 +1390,7 @@ function App() {
         })
       }
     },
-    [lines],
+    [lines, confirmedDuration],
   )
 
   const nudgeLines = useCallback(
@@ -1855,8 +1905,11 @@ function App() {
         if (Math.abs(audio.currentTime * 1000 - restoreMs) > 20) {
           audio.currentTime = restoreMs / 1000
         }
-        void audio.play()
-        setIsPlaying(true)
+        void audio.play().catch(() => {
+          if (mediaRef.current !== audio || audio.currentSrc !== mediaUrl) return
+          setIsPlaying(false)
+          setProblem('无法播放当前媒体，请检查格式或重新关联文件')
+        })
       } else {
         const next = audio.currentTime * 1000
         playbackPositionRef.current = next
@@ -2015,13 +2068,97 @@ function App() {
     placeLineOnTimeline(id, visibleStartMs + ratio * visibleDurationMs)
   }
 
+  const lastScheduledProject = useRef<string>()
+  const [saves] = useState(() => createSaveQueue<StoredSession>(
+    async session => {
+      await saveRecentSession(session)
+      void refreshRecentSessions()
+    },
+    () => setProblem('最近记录保存失败，请检查磁盘空间或另存工程。'),
+  ))
+
+  const cancelRecognition = useCallback(() => {
+    const id = activeRecognitionRequestRef.current
+    activeRecognitionRequestRef.current = null
+    draftSource.current = null
+    if (id && window.shadowtickDesktop) {
+      const project = recentSessionIdRef.current
+      setStoppingRecognition(true)
+      void window.shadowtickDesktop.cancelAlignment(id).catch(() => {
+        if (project === recentSessionIdRef.current) setProblem('取消失败，请稍后重试')
+      }).finally(() => setStoppingRecognition(false))
+    }
+    setRecognition({ status: 'idle', progress: 0, message: '', draft: [], alignedIds: [] })
+  }, [])
+
+  const prepareSwitch = async (token: number) => {
+    try { await saves.flush() }
+    catch {
+      if (token !== switchToken.current || !window.confirm('最近记录保存失败。仍要放弃未保存的修改并切换工程吗？')) return false
+      saves.discard()
+    }
+    return token === switchToken.current
+  }
+
+  const beginProject = (id: string, next: LyricLine[], timed: Set<string>, replaceMedia: boolean) => {
+    cancelRecognition()
+    cancelTimelineDragRef.current?.()
+    cancelPrecisionScrubRef.current?.()
+    mediaRef.current?.pause()
+    setIsPlaying(false)
+    setIsScrubbing(false)
+    if (replaceMedia) {
+      mediaAnalysisAbortRef.current?.abort()
+      mediaAnalysisAbortRef.current = null
+      setConfirmedDuration(undefined)
+      setWaveformStatus('idle')
+    }
+    recentSessionIdRef.current = id
+    if (historyTimerRef.current !== null) window.clearTimeout(historyTimerRef.current)
+    historyTimerRef.current = null
+    historyPastRef.current = []
+    historyFutureRef.current = []
+    historyRestoringRef.current = false
+    const conflicts = findTimingConflictIds(next, timed)
+    const baseline = createEditSnapshot(next, timed, conflicts)
+    currentEditSnapshotRef.current = lastCommittedSnapshotRef.current = baseline
+    setRejectedOverlapIds(conflicts)
+    updateHistoryAvailability()
+    setEditingLineId(null)
+    setLyricContextMenu(null)
+    setTimelineSelectedIds(new Set())
+    timelineClipboardRef.current = []
+    timelineSelectionAnchorRef.current = null
+    setProblem('')
+  }
+
+  const analyze = useCallback(async (file: Blob, path: string) => {
+    mediaAnalysisAbortRef.current?.abort()
+    const controller = new AbortController()
+    mediaAnalysisAbortRef.current = controller
+    setWaveformStatus('running')
+    try {
+      const analysis = await extractMediaAnalysis(file, path, controller.signal)
+      if (mediaAnalysisAbortRef.current !== controller) return
+      setWaveform(analysis.waveform)
+      setSpectrum(analysis.spectrum)
+      setWaveformStatus('ready')
+    } catch (error) {
+      if (controller.signal.aborted || mediaAnalysisAbortRef.current !== controller) return
+      setWaveformStatus('error')
+      setProblem(error instanceof Error ? error.message : '媒体分析失败，请重新选择媒体')
+    } finally {
+      if (mediaAnalysisAbortRef.current === controller) mediaAnalysisAbortRef.current = null
+    }
+  }, [])
+
   const handleMedia = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
     if (!file) return
     event.currentTarget.value = ''
-    mediaRef.current?.pause()
-    setIsPlaying(false)
-    recentSessionIdRef.current = crypto.randomUUID()
+    if (!await prepareSwitch(++switchToken.current)) return
+    beginProject(crypto.randomUUID(), lines, timedIds, true)
+    setDurationMs(DEFAULT_DURATION_MS)
     if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current)
     const url = URL.createObjectURL(file)
     objectUrlRef.current = url
@@ -2035,68 +2172,26 @@ function App() {
     setCurrentTimeMs(0)
     setWaveform([])
     setSpectrum([])
-    setWaveformStatus('running')
-    setNotice(`已载入${kind === 'video' ? '视频' : '音频'} · ${file.name}`)
-    mediaAnalysisAbortRef.current?.abort()
-    const controller = new AbortController()
-    mediaAnalysisAbortRef.current = controller
-    try {
-      const analysis = await extractMediaAnalysis(file, controller.signal)
-      setWaveform(analysis.waveform)
-      setSpectrum(analysis.spectrum)
-      setWaveformStatus('ready')
-    } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') return
-      setWaveformStatus('error')
-      setNotice(`媒体已载入，但当前格式无法在浏览器内生成波形 · ${file.name}`)
-    } finally {
-      if (mediaAnalysisAbortRef.current === controller) {
-        mediaAnalysisAbortRef.current = null
-      }
-    }
+    await analyze(file, getDesktopMediaPath(file))
   }
 
   const activateAnalysisMode = useCallback(async (mode: 'mix' | 'voice') => {
     setWaveformMode(mode)
-    const hasDetailedWaveform = (waveform[0]?.length ?? 0) >= 16_384
-    const hasDetailedSpectrum = spectrum.length >= 2_048
-    if (
-      !mediaBlob ||
-      (mode === 'mix' ? hasDetailedWaveform : hasDetailedSpectrum)
-    ) {
-      return
-    }
-    setWaveformStatus('running')
-    mediaAnalysisAbortRef.current?.abort()
-    const controller = new AbortController()
-    mediaAnalysisAbortRef.current = controller
-    try {
-      const analysis = await extractMediaAnalysis(mediaBlob, controller.signal)
-      setWaveform(analysis.waveform)
-      setSpectrum(analysis.spectrum)
-      setWaveformStatus('ready')
-    } catch (error) {
-      if (error instanceof DOMException && error.name === 'AbortError') return
-      setWaveformStatus('error')
-      setNotice('当前媒体无法在浏览器内生成人声频谱图')
-    } finally {
-      if (mediaAnalysisAbortRef.current === controller) {
-        mediaAnalysisAbortRef.current = null
-      }
-    }
-  }, [mediaBlob, spectrum.length, waveform])
+    if (!mediaBlob || (mode === 'mix' ? (waveform[0]?.length ?? 0) >= 16_384 : spectrum.length >= 2_048)) return
+    await analyze(mediaBlob, mediaPath)
+  }, [mediaBlob, mediaPath, spectrum.length, waveform, analyze])
 
   const handleLyricsFile = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
     if (!file) return
-    recentSessionIdRef.current = crypto.randomUUID()
-    const text = await file.text()
-    setPasteText(text)
+    event.currentTarget.value = ''
+    const token = ++switchToken.current
+    const text = await file.text().catch(() => '')
+    if (token !== switchToken.current) return
     const imported = parseImportedFile(file.name, text)
-    if (!imported.length) {
-      setNotice('没有识别到有效歌词行')
-      return
-    }
+    if (!imported.length) { setProblem('无法读取有效歌词，请检查文件内容'); return }
+    if (!await prepareSwitch(token)) return
+    setPasteText(text)
     const extension = file.name.split('.').pop()?.toLowerCase()
     const format =
       extension === 'lrc' || extension === 'srt' || extension === 'ass' || extension === 'ssa'
@@ -2104,30 +2199,28 @@ function App() {
         : detectLyricsTextFormat(text)
     const hasTimecodes = format !== 'plain'
     const importedTimedIds = hasTimecodes ? new Set(imported.map((line) => line.id)) : new Set<string>()
+    beginProject(crypto.randomUUID(), imported, importedTimedIds, false)
     setLines(imported)
     setSelectedIds(new Set([imported[0].id]))
     setTimedIds(importedTimedIds)
-    setTimelineSelectedIds(new Set())
-    setRejectedOverlapIds(new Set())
     setFocusedLineId(imported[0].id)
     setOutputBaseName(file.name.replace(/\.[^.]+$/, ''))
     setNotice(`已导入 ${imported.length} 行${hasTimecodes ? '带时间码的歌词' : '歌词'}`)
   }
 
-  const importPastedLyrics = () => {
+  const importPastedLyrics = async () => {
     const format = detectLyricsTextFormat(pasteText)
     const imported = parseLyricsText(pasteText, format)
     if (!imported.length) {
       setNotice('先粘贴几行歌词')
       return
     }
-    recentSessionIdRef.current = crypto.randomUUID()
+    if (!await prepareSwitch(++switchToken.current)) return
     const importedTimedIds = format === 'plain' ? new Set<string>() : new Set(imported.map((line) => line.id))
+    beginProject(crypto.randomUUID(), imported, importedTimedIds, false)
     setLines(imported)
     setSelectedIds(new Set([imported[0].id]))
     setTimedIds(importedTimedIds)
-    setTimelineSelectedIds(new Set())
-    setRejectedOverlapIds(new Set())
     setFocusedLineId(imported[0].id)
     setNotice(`已从文本载入 ${imported.length} 行${format === 'plain' ? '' : '时间轴内容'}`)
   }
@@ -2167,7 +2260,7 @@ function App() {
       `${outputBaseName.trim() || 'shadow-lrc'}.shadowlrc`,
       JSON.stringify(state, null, 2),
     )
-    setNotice(`已保存临时状态${mediaName ? ' · 媒体文件需在其他设备上重新关联' : ''}`)
+    setNotice(`已发起工程下载${mediaName ? ' · 媒体文件需在其他设备上重新关联' : ''}`)
   }, [
     currentTimeMs,
     durationMs,
@@ -2189,7 +2282,7 @@ function App() {
     wordZoom,
   ])
 
-  const applyWorkState = useCallback((state: TemporaryWorkState) => {
+  const applyWorkState = (state: TemporaryWorkState) => {
     setPrecisionMode(state.precisionMode === 'word' ? 'word' : 'line')
     setWordZoom([1, 2, 4, 8].includes(state.wordZoom ?? 1) ? state.wordZoom ?? 1 : 1)
     setOutputBaseName(state.outputBaseName || 'shadow-lrc')
@@ -2202,20 +2295,21 @@ function App() {
     const restoredTimedIds = retainValidTimedIds(
       restoredLines,
       requestedTimedIds,
-      restoredDuration,
     )
     const repairedCount = requestedTimedIds.size - restoredTimedIds.size
+    beginProject(crypto.randomUUID(), restoredLines, restoredTimedIds, true)
     setLines(restoredLines)
     setTimedIds(restoredTimedIds)
-    setTimelineSelectedIds(new Set())
-    setRejectedOverlapIds(new Set())
+    setMediaPath('')
     setFocusedLineId(state.selectedId ?? null)
     setSelectedIds(new Set(state.selectedId ? [state.selectedId] : []))
     setCurrentTimeMs(Number.isFinite(state.currentTimeMs) ? state.currentTimeMs : 0)
     playbackPositionRef.current = Number.isFinite(state.currentTimeMs) ? state.currentTimeMs : 0
     setDurationMs(restoredDuration)
     setPlaybackRate(Number.isFinite(state.playbackRate) ? state.playbackRate : 1)
-    setWaveform(normalizeStoredWaveform(state.waveform))
+    const restoredWaveform = normalizeStoredWaveform(state.waveform)
+    setWaveform(restoredWaveform)
+    setWaveformStatus(restoredWaveform[0]?.length ? 'ready' : 'idle')
     setSpectrum(Array.isArray(state.spectrum) ? state.spectrum : [])
     setWaveformMode(state.waveformMode === 'voice' ? 'voice' : 'mix')
     setGlobalOffsetMs(Number.isFinite(state.globalOffsetMs) ? state.globalOffsetMs : 0)
@@ -2236,17 +2330,20 @@ function App() {
         ? `${restoredMessage} · 已解除 ${repairedCount} 行异常时间占用`
         : restoredMessage,
     )
-  }, [])
+  }
 
   const handleWorkStateFile = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
     if (!file) return
     try {
+      const token = ++switchToken.current
       const state = JSON.parse(await file.text()) as TemporaryWorkState
-      if (state.version !== 1 || !Array.isArray(state.lines)) throw new Error('invalid state')
+      if (state.version !== 1 || !Array.isArray(state.timedIds) || typeof state.pasteText !== 'string') throw new Error('invalid state')
+      checkedLines(state.lines)
+      if (!await prepareSwitch(token)) return
       applyWorkState(state)
     } catch {
-      setNotice('无法读取这个临时状态文件')
+      setProblem('无法读取这个临时状态文件')
     } finally {
       event.target.value = ''
     }
@@ -2254,28 +2351,31 @@ function App() {
 
   const restoreRecentSession = async (id: string) => {
     try {
+      const token = ++switchToken.current
+      if (!await prepareSwitch(token)) return
+      if (id === recentSessionIdRef.current) { setRecentOpen(false); return }
       const session = await getRecentSession(id)
+      if (token !== switchToken.current) return
       if (!session) throw new Error('missing session')
-      if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current)
-      const url = URL.createObjectURL(session.mediaBlob)
-      objectUrlRef.current = url
-      recentSessionIdRef.current = session.id
-      setOutputBaseName(session.outputBaseName)
-      setPasteText(session.pasteText)
+      checkedLines(session.lines)
       const requestedTimedIds = new Set(session.timedIds)
       const restoredLines = restoreLrcTiming(session.lines.map(normalizeLineWords), session.pasteText || '')
       const restoredTimedIds = retainValidTimedIds(
         restoredLines,
         requestedTimedIds,
-        session.durationMs,
       )
       const repairedCount = requestedTimedIds.size - restoredTimedIds.size
+      if (!await prepareSwitch(token)) return
+      const url = session.mediaBlob ? URL.createObjectURL(session.mediaBlob) : ''
+      beginProject(session.id, restoredLines, restoredTimedIds, true)
+      if (objectUrlRef.current) URL.revokeObjectURL(objectUrlRef.current)
+      objectUrlRef.current = url
+      setOutputBaseName(session.outputBaseName)
+      setPasteText(session.pasteText)
       setLines(restoredLines)
       setPrecisionMode(session.precisionMode === 'word' ? 'word' : 'line')
       setWordZoom([1, 2, 4, 8].includes(session.wordZoom ?? 1) ? session.wordZoom ?? 1 : 1)
       setTimedIds(restoredTimedIds)
-      setTimelineSelectedIds(new Set())
-      setRejectedOverlapIds(new Set())
       setFocusedLineId(session.selectedId ?? null)
       setSelectedIds(new Set(session.selectedId ? [session.selectedId] : []))
       setCurrentTimeMs(session.currentTimeMs)
@@ -2300,137 +2400,74 @@ function App() {
         }`,
       )
     } catch {
-      setNotice('无法重新打开这条最近记录')
+      setProblem('无法重新打开这条最近记录')
     }
   }
 
   const runRecognition = async () => {
-    if (!lines.length || !mediaBlob) {
-      setNotice('请先载入歌词和可识别的音频或视频')
-      return
-    }
-    if (!hasDesktopAi()) {
-      setNotice('AI 对齐需要在 ShadowTick 桌面端中使用')
-      return
-    }
-    try {
-      const modelStatus = await window.shadowtickDesktop!.getModelStatus()
-      const missingModels = modelStatus.packages.filter(
-        (item) => item.required && !item.ready,
-      )
-      if (missingModels.length) {
-        setSettingsOpen(true)
-        setNotice(`请先下载 AI 模型 · 缺少 ${missingModels.map((item) => item.name).join('、')}`)
-        return
-      }
-    } catch (error) {
-      setNotice(`无法读取模型状态 · ${error instanceof Error ? error.message : String(error)}`)
-      return
-    }
-    let recognitionMediaPath = mediaPath
-    if (!recognitionMediaPath) {
-      try {
-        recognitionMediaPath =
-          await window.shadowtickDesktop?.selectMediaFile() ?? ''
-      } catch {
-        recognitionMediaPath = ''
-      }
-      if (!recognitionMediaPath) {
-        setNotice(`请重新关联 ${mediaName || '当前媒体文件'} 后再执行 AI 对齐`)
-        return
-      }
-      setMediaPath(recognitionMediaPath)
-    }
-    setRecognition({
-      status: 'running',
-      progress: 1,
-      message: '正在初始化离线 AI 引擎 · 首次加载模型可能需要较长时间',
-      draft: [],
-      alignedIds: [],
-    })
+    if (stoppingRecognition || activeRecognitionRequestRef.current) return
+    const bridge = window.shadowtickDesktop
+    if (!bridge || !mediaBlob || !lines.length) return
     const requestId = crypto.randomUUID()
     activeRecognitionRequestRef.current = requestId
+    draftSource.current = null
+    const source = currentEditSnapshotKey
+    const current = () => activeRecognitionRequestRef.current === requestId
+    setRecognition({ status: 'running', progress: 1, message: '正在检查模型', draft: [], alignedIds: [] })
     try {
-      const result = await window.shadowtickDesktop!.alignLyrics({
-        requestId,
-        mediaPath: recognitionMediaPath,
-        durationMs,
-        lines: lines.map((line) => ({ id: line.id, text: line.text })),
+      const modelStatus = await bridge.getModelStatus()
+      if (!current()) return
+      if (modelStatus.packages.some(item => item.required && !item.ready)) {
+        setSettingsOpen(true)
+        throw new Error('请先下载或修复所需模型')
+      }
+      const path = mediaPath || await bridge.selectMediaFile()
+      if (!current()) return
+      if (!path) { cancelRecognition(); return }
+      setMediaPath(path)
+      const result = await bridge.alignLyrics({
+        requestId, mediaPath: path, durationMs: confirmedDuration ?? durationMs,
+        lines: lines.map(({ id, text }) => ({ id, text })),
       })
-      const returned: AiAlignmentResult[] = Array.isArray(result.aligned)
-        ? result.aligned
-        : []
-      const lineIds = new Set(lines.map((line) => line.id))
-      const aligned = returned.filter(
-        (item) =>
-          lineIds.has(item.id) && isValidTimingRange(item, durationMs),
-      )
-      const rejectedCount = returned.length - aligned.length
-      const backend = result.backend
-      const warnings = result.warnings ?? []
-      const alignmentById = new Map(aligned.map((item) => [item.id, item]))
-      const draft = lines.map((line) => {
-        const alignment = alignmentById.get(line.id)
-        return alignment
-          ? {
-              ...line,
-              startMs: alignment.startMs,
-              endMs: alignment.endMs,
-              source: 'ai' as const,
-              confidence: alignment.confidence,
-            }
-          : line
+      if (!current()) return
+      if (editSnapshotKey(currentEditSnapshotRef.current) !== source) {
+        throw new Error('歌词或时间已修改，请重新生成草稿')
+      }
+      const ids = new Set(lines.map(line => line.id))
+      const aligned = (result.aligned ?? []).filter(item => ids.has(item.id) && isValidTimingRange(item, confirmedDuration))
+      if (!aligned.length) throw new Error('没有可用的对齐结果，请检查歌词与媒体')
+      const byId = new Map(aligned.map(item => [item.id, item]))
+      const draft = lines.map(line => {
+        const item = byId.get(line.id)
+        return item ? { ...line, startMs: item.startMs, endMs: item.endMs, source: 'ai' as const, confidence: item.confidence } : line
       })
-      setRecognition({
-        status: 'success',
-        progress: 100,
-        message: `${backend} 已生成对齐草稿。`,
-        draft,
-        alignedIds: [...alignmentById.keys()],
-      })
-      setNotice(
-        rejectedCount
-          ? `AI 草稿已生成 · 已拦截 ${rejectedCount} 行异常时间`
-          : warnings.length
-          ? `AI 草稿已生成 · ${warnings[0]}`
-          : `AI 草稿已生成 ${aligned.length} 行，可点击“应用草稿”写入`,
-      )
+      draftSource.current = source
+      setRecognition({ status: 'success', progress: 100, message: '草稿已生成', draft, alignedIds: [...byId.keys()] })
+      if (result.warnings?.length) setProblem(result.warnings[0])
     } catch (error) {
+      if (!current()) return
       const message = error instanceof Error ? error.message : 'AI 对齐失败'
-      setRecognition({
-        status: 'error',
-        progress: 0,
-        message,
-        draft: [],
-        alignedIds: [],
-      })
-      setNotice(`AI 对齐失败 · ${message}`)
-      if (message.includes('模型')) setSettingsOpen(true)
+      setRecognition({ status: 'error', progress: 0, message, draft: [], alignedIds: [] })
+      setProblem(message)
     } finally {
-      activeRecognitionRequestRef.current = null
+      if (current()) activeRecognitionRequestRef.current = null
     }
   }
 
   const applyRecognitionDraft = () => {
     if (!recognition.draft.length) return
-    const alignedIds = retainValidTimedIds(
-      recognition.draft,
-      new Set(recognition.alignedIds),
-      durationMs,
-    )
-    setLines(recognition.draft.map((line) => ({ ...line })))
-    setTimedIds((previous) => new Set([...previous, ...alignedIds]))
-    setRejectedOverlapIds(
-      (previous) => new Set([...previous].filter((id) => !alignedIds.has(id))),
-    )
+    if (draftSource.current !== currentEditSnapshotKey || draftSource.current !== editSnapshotKey(currentEditSnapshotRef.current)) {
+      cancelRecognition()
+      setProblem('歌词或时间已修改，请重新生成草稿')
+      return
+    }
+    const alignedIds = retainValidTimedIds(recognition.draft, new Set(recognition.alignedIds), confirmedDuration)
+    const patches = new Map(recognition.draft.filter(line => alignedIds.has(line.id)).map(line => [line.id, line]))
+    commitPendingHistory()
+    setLines(lines.map(line => patches.get(line.id) ?? line))
+    setTimedIds(new Set([...timedIds, ...alignedIds]))
     setTimelineSelectedIds(new Set())
-    setRecognition((previous) => ({
-      ...previous,
-      status: 'idle',
-      message: 'AI 草稿已应用，可继续手动修正。',
-      draft: [],
-      alignedIds: [],
-    }))
+    cancelRecognition()
     setNotice(`已应用 ${alignedIds.size} 行 AI 对齐草稿`)
   }
 
@@ -2458,7 +2495,7 @@ function App() {
     }
     return <div className="word-wave-empty">{waveformStatus === 'running' ? '正在生成媒体分析…' : waveformStatus === 'error' ? '媒体分析失败，请重新选择媒体' : '载入媒体后显示波形与频谱'}</div>
   }, [wordLine?.startMs, wordLine?.endMs, waveform, vocalSpectrum, waveformMode, waveformStatus, durationMs])
-  const incompleteWordLines = lines.filter(line => ['partial', 'invalid'].includes(wordTimingStatus(line)))
+  const incompleteWordLines = useMemo(() => lines.filter(line => ['partial', 'invalid'].includes(wordTimingStatus(line))), [lines])
   const [exportPreviewMode, setExportPreviewMode] = useState<'line' | 'word'>('line')
 
   const exportFile = (format: 'lrc' | 'srt' | 'ass') => {
@@ -2477,7 +2514,7 @@ function App() {
           ? buildSrt(lines, globalOffsetMs)
           : buildAss(lines, globalOffsetMs)
     downloadText(`${baseName}.${format}`, content)
-    setNotice(`已导出 ${format.toUpperCase()} · ${validation.warnings.length ? '含警告' : '校验通过'}`)
+    setNotice(`已发起 ${format.toUpperCase()} 下载 · ${validation.warnings.length ? '含警告' : '校验通过'}`)
   }
 
   // Preview only the affected clips; history, validation and persistence run on release.
@@ -2932,7 +2969,9 @@ function App() {
     const audio = mediaRef.current
     if (!audio) return
     const onLoaded = () => {
-      const nextDuration = audio.duration * 1000 || DEFAULT_DURATION_MS
+      if (audio.currentSrc !== mediaUrl || !Number.isFinite(audio.duration) || audio.duration <= 0) return
+      const nextDuration = audio.duration * 1000
+      setConfirmedDuration(nextDuration)
       setDurationMs(nextDuration)
       const restoreMs = clamp(playbackPositionRef.current, 0, nextDuration)
       audio.currentTime = restoreMs / 1000
@@ -2946,9 +2985,18 @@ function App() {
       setCurrentTimeMs(next)
       setIsPlaying(false)
     }
+    const onPlay = () => setIsPlaying(true)
+    const onPause = () => setIsPlaying(false)
+    audio.addEventListener('playing', onPlay)
+    audio.addEventListener('pause', onPause)
+    audio.addEventListener('error', onPause)
+    if (audio.readyState >= 1 && audio.currentSrc === mediaUrl && !confirmedDuration) onLoaded()
     audio.addEventListener('loadedmetadata', onLoaded)
     audio.addEventListener('ended', onEnded)
     return () => {
+      audio.removeEventListener('playing', onPlay)
+      audio.removeEventListener('pause', onPause)
+      audio.removeEventListener('error', onPause)
       audio.removeEventListener('loadedmetadata', onLoaded)
       audio.removeEventListener('ended', onEnded)
     }
@@ -2979,7 +3027,10 @@ function App() {
           setPlaybackLineId(nextLineId)
         }
         const now = performance.now()
-        if (!(currentStep === 3 && precisionMode === 'word') && (changedLine || now - playbackStateSyncRef.current >= 80)) {
+        // The DOM clock and cursor already follow every frame. Only resync the full
+        // timeline on line changes or when a zoomed viewport needs to follow.
+        const interval = currentStep === 3 ? clamp(visibleDurationMs * 0.06, 80, 500) : 80
+        if (!(currentStep === 3 && precisionMode === 'word') && (changedLine || now - playbackStateSyncRef.current >= interval)) {
           playbackStateSyncRef.current = now
           setCurrentTimeMs(next)
         }
@@ -2988,7 +3039,7 @@ function App() {
     }
     frame = window.requestAnimationFrame(syncPlaybackClock)
     return () => window.cancelAnimationFrame(frame)
-  }, [currentStep, precisionMode, isPlaying, mediaUrl, paintPlaybackPosition, timedLines])
+  }, [currentStep, precisionMode, isPlaying, mediaUrl, paintPlaybackPosition, timedLines, visibleDurationMs])
 
   useEffect(() => {
     void refreshRecentSessions()
@@ -3037,41 +3088,33 @@ function App() {
   }, [lyricContextMenu])
 
   useEffect(() => {
-    if (isPlaying || isScrubbing || wordBusy || !mediaBlob || !mediaName || (!lines.length && !pasteText.trim())) return
-    const timer = window.setTimeout(() => {
-      void saveRecentSession({
-        id: recentSessionIdRef.current,
-        updatedAt: Date.now(),
-        outputBaseName,
-        pasteText,
-        lines,
-        timedIds: [...timedIds],
-        selectedId: firstSelectedId,
-        currentTimeMs: playbackPositionRef.current,
-        durationMs,
-        playbackRate,
-        mediaName,
-        mediaKind,
-        mediaBlob,
-        mediaPath,
-        waveform,
-        spectrum,
-        waveformMode,
-        globalOffsetMs,
-        snapMs,
-        snapEnabled,
-        precisionMode,
-        wordZoom,
-      })
-        .then(refreshRecentSessions)
-        .catch(() => setNotice('最近记录未能写入浏览器存储'))
-    }, 700)
-    return () => window.clearTimeout(timer)
+    const bridge = window.shadowtickDesktop
+    if (bridge?.onFlushRequest) return bridge.onFlushRequest(async () => {
+      try { await saves.flush(); return true }
+      catch { setProblem('保存失败，请重试或另存工程'); return false }
+    })
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      if (!saves.dirty) return
+      void saves.flush().catch(() => setProblem('最近记录保存失败'))
+      event.preventDefault()
+      event.returnValue = true
+    }
+    window.addEventListener('beforeunload', beforeUnload)
+    return () => window.removeEventListener('beforeunload', beforeUnload)
+  }, [saves])
+
+  useEffect(() => {
+    if (!mediaBlob && !lines.length && !pasteText.trim() && lastScheduledProject.current !== recentSessionIdRef.current) return
+    lastScheduledProject.current = recentSessionIdRef.current
+    saves.schedule({
+      id: recentSessionIdRef.current, updatedAt: Date.now(), outputBaseName, pasteText, lines,
+      timedIds: [...timedIds], selectedId: firstSelectedId, currentTimeMs: playbackPositionRef.current,
+      durationMs, playbackRate, mediaName, mediaKind, mediaBlob, mediaPath, waveform, spectrum,
+      waveformMode, globalOffsetMs, snapMs, snapEnabled, precisionMode, wordZoom,
+    })
   }, [
-    currentTimeMs,
+    saves,
     isPlaying,
-    isScrubbing,
-    wordBusy,
     durationMs,
     firstSelectedId,
     globalOffsetMs,
@@ -3165,8 +3208,9 @@ function App() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (isTextEditingTarget(event.target)) return
-      if (event.target instanceof HTMLElement && event.target.closest('[role="separator"], [role="dialog"], [role="menu"]')) return
+      if (settingsOpen || isTextEditingTarget(event.target)) return
+      const command = (event.ctrlKey || event.metaKey) && ['s', 'z', 'y'].includes(event.key.toLowerCase())
+      if (!command && !isWorkspaceKeyTarget(event.target)) return
       if (event.code === 'Space') {
         event.preventDefault()
         event.stopPropagation()
@@ -3334,7 +3378,7 @@ function App() {
       }
     }
     const onKeyUp = (event: KeyboardEvent) => {
-      if (isTextEditingTarget(event.target)) return
+      if (settingsOpen || isTextEditingTarget(event.target) || !isWorkspaceKeyTarget(event.target)) return
       if (event.code === 'Space' || event.key === 'Enter') {
         event.preventDefault()
         event.stopPropagation()
@@ -3347,6 +3391,7 @@ function App() {
       window.removeEventListener('keyup', onKeyUp, true)
     }
   }, [
+    settingsOpen,
     copyTimelineSelection,
     cutTimelineSelection,
     deleteSelected,
@@ -3416,8 +3461,8 @@ function App() {
             running={recognition.status === 'running'}
             aria-busy={recognition.status === 'running'}
             aria-label={
-              recognition.status === 'running'
-                ? `AI 对齐：${getAiProgressLabel(recognition.message, recognition.progress)} ${recognition.progress}%`
+              stoppingRecognition ? '正在停止 AI 对齐' : recognition.status === 'running'
+                ? `取消 AI 对齐：${getAiProgressLabel(recognition.message, recognition.progress)} ${recognition.progress}%`
                 : recognition.status === 'success' && recognition.draft.length
                   ? '重新生成 AI 对齐'
                   : recognition.status === 'error'
@@ -3425,8 +3470,7 @@ function App() {
                     : 'AI 对齐'
             }
             disabled={
-              recognition.status === 'running' ||
-              !mediaUrl ||
+              stoppingRecognition || !mediaUrl ||
               !lines.length ||
               !hasDesktopAi()
             }
@@ -3434,18 +3478,18 @@ function App() {
               !hasDesktopAi()
                 ? 'AI 对齐需要 ShadowTick 桌面端'
                 : recognition.status === 'running'
-                  ? `${getAiProgressLabel(recognition.message, recognition.progress)} ${recognition.progress}%`
+                  ? `点击取消 · ${getAiProgressLabel(recognition.message, recognition.progress)} ${recognition.progress}%`
                 : recognition.status === 'error'
                   ? recognition.message
                 : !mediaPath
                   ? '点击后重新关联媒体文件'
                   : undefined
             }
-            onClick={() => void runRecognition()}
+            onClick={() => recognition.status === 'running' ? cancelRecognition() : void runRecognition()}
           >
             {recognition.status === 'running' ? <Activity size={16} /> : <Sparkles size={16} />}
             <span className="transport-ai-copy">
-              {recognition.status === 'running' ? (
+              {stoppingRecognition ? '正在停止' : recognition.status === 'running' ? (
                 <>
                   <span className="transport-ai-status">
                     <span className="transport-ai-message">
@@ -3935,7 +3979,7 @@ function App() {
                 onChange={(mode) => { mediaRef.current?.pause(); setIsPlaying(false); cancelTimelineDragRef.current?.(); setPrecisionMode(mode); if (mode === 'word' && wordLine) seekTo(wordLine.startMs) }} />
             </div>
             <div className="precision-mode-stack">
-            <ModePanel className="precision-mode-panel" active={precisionMode === 'word'}><WordTimingEditor
+            <ModePanel className="precision-mode-panel" active={precisionMode === 'word'}><PlaybackWordEditor key={recentSessionIdRef.current}
               active={currentStep === 3 && precisionMode === 'word' && !settingsOpen && !recentOpen}
               mediaPath={mediaPath} mediaKey={mediaUrl} onMediaPath={setMediaPath} onRequireModels={() => setSettingsOpen(true)}
               lines={lines} selectedId={firstSelectedId} timedIds={timedIds} mediaRef={mediaRef} durationMs={playbackDurationMs}
@@ -4075,7 +4119,7 @@ function App() {
                 </section>
               </div>
               <section className="lyrics-panel precision-lyrics">
-                <LyricProgressHeading total={lines.length} completed={lines.filter(line => timedIds.has(line.id) && !conflictIds.has(line.id)).length} />
+                <LyricProgressHeading total={lines.length} completed={timedLineCount} />
                 <div ref={precisionLyricsRef} className="lyric-list">
                   {lines.map((line, index) => (
                     <MemoLyricRow
@@ -4084,7 +4128,7 @@ function App() {
                       index={index}
                       focused={focusedLineId === line.id}
                       active={isPlaying && playbackLineId === line.id}
-                      timed={timedIds.has(line.id) && !conflictIds.has(line.id)}
+                      timed={timedIds.has(line.id) && !conflictIds.has(line.id) && isValidTimingRange(line, confirmedDuration)}
                       conflict={conflictIds.has(line.id)}
                       editing={editingLineId === line.id}
                       onSelect={() => setFocusedLineId(line.id)}
@@ -4127,7 +4171,7 @@ function App() {
               <SegmentedControl label="歌词预览模式" value={exportPreviewMode} options={[{ value: 'line', label: '整行' }, { value: 'word', label: '逐字' }]} onChange={setExportPreviewMode} />
               <div ref={exportLyricsRef} className="export-lyrics-preview" data-preview-mode={exportPreviewMode}>
                 {lines.map((line) => {
-                  const timed = timedIds.has(line.id) && !conflictIds.has(line.id)
+                  const timed = timedIds.has(line.id) && !conflictIds.has(line.id) && isValidTimingRange(line, confirmedDuration)
                   const active = playbackLineId === line.id
                   return (
                     <button
@@ -4163,6 +4207,12 @@ function App() {
           </section>
         ) : null}
         {lyricContextMenuPortal}
+        {(problem || (currentStep === 4 && (validation.errors[0] || incompleteWordLines.length > 0))) ? (
+          <div className="project-notice" role="alert">
+            <span>{problem || validation.errors[0] || '请先完成逐字时间，再导出 ASS'}</span>
+            {problem && <IconButton label="关闭提示" onClick={() => setProblem('')}><X size={14} /></IconButton>}
+          </div>
+        ) : null}
         <span className="visually-hidden" aria-live="polite">{notice}</span>
         {currentStep < 4 ? (
           <div className="page-navigation">

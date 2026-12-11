@@ -17,6 +17,14 @@ from .sofa import (
 )
 
 
+def _check_audio(path: Path) -> None:
+    with wave.open(str(path), "rb") as audio:
+        while block := audio.readframes(32_768):
+            if any(abs(sample) >= 32 for sample in array("h", block)):
+                return
+    raise ValueError("当前行区间没有可用声音，请检查行时间和媒体")
+
+
 def validate_word_request(request: dict) -> tuple[dict, list[dict]]:
     lines = request.get("lines")
     if not isinstance(lines, list) or len(lines) != 1:
@@ -152,13 +160,7 @@ def align_word_request(request: dict, emit) -> dict:
         clip = work / "source.wav"
         _extract_segment(ffmpeg, media, clip, start_ms, end_ms)
 
-        def check_audio(path):
-            with wave.open(str(path), 'rb') as audio:
-                samples = array('h', audio.readframes(audio.getnframes()))
-            if not samples or max(map(abs, samples)) < 32:
-                raise ValueError("当前行区间没有可用声音，请检查行时间和媒体")
-
-        check_audio(clip)
+        _check_audio(clip)
         separator_runtime, _ = _resolve_separator_runtime()
         vocal, warnings, _ = _separate_vocals(clip, work / "vocals", separator_runtime, ffmpeg)
         runtime = {}
@@ -170,7 +172,7 @@ def align_word_request(request: dict, emit) -> dict:
                 segments.mkdir(parents=True)
                 _extract_segment(ffmpeg, vocal, segments / "line.wav",
                                  line["startMs"] - start_ms, line["endMs"] - start_ms)
-                check_audio(segments / "line.wav")
+                _check_audio(segments / "line.wav")
                 (segments / "line.lab").write_text(" ".join(t for group in groups for t in group), encoding="utf-8")
                 _run_sofa_inference(root, model, segments.parent, dictionary, g2p, runtime=runtime)
                 with (segments / "confidence" / "confidence.csv").open(encoding="utf-8", newline="") as handle:

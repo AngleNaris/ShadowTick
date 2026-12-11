@@ -3,17 +3,17 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
-const readline = require('node:readline')
+const { runJsonChild, sendIfAlive, watchOwner } = require('../desktop/sidecar.cjs')
 const { EventEmitter } = require('node:events')
 const { PassThrough } = require('node:stream')
 const source = fs.readFileSync(path.join(__dirname, '../desktop/main.cjs'), 'utf8')
-const implementation = source.slice(source.indexOf('async function runAiSidecar('), source.indexOf('\nfunction createWindow()', source.indexOf('async function runAiSidecar(')))
+const implementation = source.slice(source.indexOf('async function runAiSidecar('), source.indexOf('\nfunction protectUnsavedEdits(', source.indexOf('async function runAiSidecar(')))
 const words = [{ id: '0', text: '你', startMs: 0, endMs: 350, source: 'ai', review: true }]
-const children = new Set()
+const children = new Map()
 let waitForCancel = false
 let batch = false
 const context = {
-  fs, path, readline, process: { env: {} }, app: { isPackaged: false },
+  fs, path, sendIfAlive, runJsonChild: options => runJsonChild({ ...options, launch: context.spawn, stop: context.stopSidecar }), process: { env: {} }, app: { isPackaged: false },
   setTimeout, clearTimeout, setInterval, clearInterval,
   DEFAULT_AI_TIMEOUT_MS: 5000, DEFAULT_AI_STALL_TIMEOUT_MS: 5000,
   validateAiRequest: () => {}, getAiLogPath: () => 'test.log',
@@ -24,7 +24,8 @@ const context = {
   spawn: () => {
     const child = new EventEmitter()
     child.stdout = new PassThrough(); child.stderr = new PassThrough()
-    child.stdin = { end: raw => {
+    child.stdin = new EventEmitter()
+    child.stdin.end = raw => {
       const request = JSON.parse(raw)
       if (!waitForCancel) setImmediate(() => {
         if (batch) child.stdout.write(JSON.stringify({ type: 'word-result', requestId: request.requestId, id: 'one', words }) + '\n')
@@ -32,7 +33,7 @@ const context = {
           ...(batch ? { results: [{ id: 'one', words }], failures: [{ id: 'two', error: 'low confidence' }] } : {}) }) + '\n')
         child.emit('close', 0, null)
       })
-    } }
+    }
     return child
   },
 }
@@ -44,6 +45,7 @@ vm.runInContext(implementation, context)
   assert.equal(children.size, 0)
   batch = true
   const contents = new EventEmitter()
+  contents.isDestroyed = () => false
   const messages = []
   contents.send = (channel, message) => messages.push({ channel, message })
   const batchResult = await context.runAiSidecar({ requestId: 'batch', mode: 'word', mediaPath: 'input.wav', lines: [{}, {}] }, contents, new AbortController().signal)
@@ -58,5 +60,50 @@ vm.runInContext(implementation, context)
   controller.abort()
   await assert.rejects(pending, /取消/)
   assert.equal(children.size, 0, 'cancelled sidecar must be cleaned')
+  const owner = new EventEmitter()
+  owner.isDestroyed = () => false
+  const ownerAbort = new AbortController()
+  const unwatch = watchOwner(owner, ownerAbort)
+  owner.emit('render-process-gone')
+  assert.ok(ownerAbort.signal.aborted)
+  unwatch()
+  assert.equal(owner.listenerCount('destroyed'), 0)
+  assert.equal(sendIfAlive({ isDestroyed: () => true, send: () => assert.fail() }, 'late', {}), false)
+  assert.equal(sendIfAlive({ isDestroyed: () => false, send() { throw Error('destroyed') } }, 'late', {}), false)
+
+  function fake(options = {}) {
+    const child = new EventEmitter()
+    child.stdout = new PassThrough()
+    child.stderr = new PassThrough()
+    child.stdin = new PassThrough()
+    let stops = 0
+    const promise = runJsonChild({ command: 'fixture', args: [], active: children,
+      timeoutMs: 500, stallMs: 200, graceMs: 20, launch: () => child,
+      stop() { stops++; child.emit('close', null, 'SIGTERM') }, ...options })
+    const emit = message => child.stdout.write(JSON.stringify(message) + '\n')
+    return { child, emit, promise, stopped: () => stops }
+  }
+  const delayed = fake()
+  delayed.emit({ type: 'result' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(children.size, 1, 'result must not free slot before close')
+  delayed.child.emit('close', 0)
+  await delayed.promise
+  const stuck = fake()
+  stuck.emit({ type: 'result' })
+  await assert.rejects(stuck.promise, /退出/)
+  assert.equal(stuck.stopped(), 1)
+  const broken = fake()
+  broken.child.stdin.emit('error', Error('EPIPE'))
+  await assert.rejects(broken.promise, /EPIPE/)
+  const noisy = fake({ stallMs: 25 })
+  const noise = setInterval(() => { noisy.child.stderr.write('noise'); noisy.emit({ type: 'unknown' }) }, 5)
+  try { await assert.rejects(noisy.promise, /进展/) } finally { clearInterval(noise) }
+  const abort = new AbortController()
+  const late = fake({ signal: abort.signal, onMessage: () => assert.fail('late message') })
+  abort.abort()
+  late.emit({ type: 'word-result' })
+  await assert.rejects(late.promise, /取消/)
+  assert.equal(children.size, 0)
   console.log('Desktop single/batch results, partial failures, streaming and cancellation passed')
 })().catch(error => { console.error(error); process.exitCode = 1 })

@@ -1,13 +1,15 @@
 ﻿param(
     [string]$OutDir = "C:\_MY_WORK\shadowstarter\dist-catalog",
     [string]$ShadowPackExe = "C:\_MY_WORK\shadowstarter\src-tauri\target\release\shadow-pack.exe",
-    [string]$SidecarExe = "C:\_MY_WORK\ShadowLrc\build\ai-sidecar\shadowtick-ai.exe",
+    [string]$SidecarExe,
     [string]$FfmpegExe = "C:\_MY_WORK\shadowencoder\ffmpeg\win\ffmpeg.exe",
     [switch]$AppOnly
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+if ($AppOnly -and -not $SidecarExe) { throw 'AppOnly 需要用 -SidecarExe 指向将保留的引擎及其相邻清单' }
+if (-not $SidecarExe) { $SidecarExe = Join-Path $RepoRoot 'build\ai-sidecar\shadowtick-ai.exe' }
 
 if (-not (Test-Path $ShadowPackExe)) { throw "找不到 shadow-pack.exe: $ShadowPackExe" }
 if (-not (Test-Path $SidecarExe)) { throw "找不到 shadowtick-ai.exe: $SidecarExe" }
@@ -16,16 +18,13 @@ if (-not (Test-Path $FfmpegExe)) { throw "找不到 ffmpeg.exe: $FfmpegExe" }
 $pkgJson = Get-Content (Join-Path $RepoRoot "package.json") -Raw | ConvertFrom-Json
 $Version = $pkgJson.version
 $GitCommit = (git -C $RepoRoot rev-parse HEAD 2>$null)
-if ([string]::IsNullOrWhiteSpace($GitCommit)) { $GitCommit = "local" }
+if ([string]::IsNullOrWhiteSpace($GitCommit)) { throw '无法确定打包提交' }
+$mode = if ($AppOnly) { 'retained' } else { 'verify' }
+$EngineCommit = & node (Join-Path $PSScriptRoot 'ai-artifact.cjs') $mode $SidecarExe
+if ($LASTEXITCODE -ne 0) { throw 'AI 引擎构建清单校验失败' }
 
-# Ensure node_modules exists (reuse main checkout junction in worktree to avoid redundant npm install)
 $NmPath = Join-Path $RepoRoot "node_modules"
-$MainNm = "C:\_MY_WORK\ShadowLrc\node_modules"
-$CreatedJunction = $false
-if (-not (Test-Path $NmPath) -and (Test-Path $MainNm)) {
-    cmd /c mklink /J "`"$NmPath`"" "`"$MainNm`"" | Out-Null
-    $CreatedJunction = $true
-}
+if (-not (Test-Path $NmPath)) { throw '请先在当前仓库安装依赖' }
 
 $StageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("shadowtick-mgr-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $StageRoot | Out-Null
@@ -87,21 +86,32 @@ try {
     }
 
     Copy-Item $SidecarExe (Join-Path $AiStage "ai-runtime\shadowtick-ai.exe") -Force
+    Copy-Item -LiteralPath "$SidecarExe.json" -Destination (Join-Path $AiStage "ai-runtime\shadowtick-ai.exe.json") -Force
     Copy-Item $FfmpegExe (Join-Path $FfStage "ffmpeg\ffmpeg.exe") -Force
 
     # Verify real headless probe across the 3 split staged packages!
     $ProbeFile = Join-Path $StageRoot "probe-report.json"
-    $env:SHADOW_MANAGED_PRODUCT_ID = "shadowtick"
-    $env:SHADOWTICK_AI_EXECUTABLE = (Join-Path $AiStage "ai-runtime\shadowtick-ai.exe")
-    $env:SHADOWTICK_FFMPEG = (Join-Path $FfStage "ffmpeg\ffmpeg.exe")
-    $env:SHADOW_PROBE_REPORT_FILE = $ProbeFile
-    $proc = Start-Process -FilePath (Join-Path $AppStage "app\ShadowTick.exe") -ArgumentList @("--shadow-self-test", "--json") -WorkingDirectory (Join-Path $AppStage "app") -NoNewWindow -Wait -PassThru
-    $probeExit = $proc.ExitCode
-    Remove-Item Env:SHADOW_MANAGED_PRODUCT_ID, Env:SHADOWTICK_AI_EXECUTABLE, Env:SHADOWTICK_FFMPEG, Env:SHADOW_PROBE_REPORT_FILE -ErrorAction SilentlyContinue
+    $probeEnv = @{
+        SHADOW_MANAGED_PRODUCT_ID = "shadowtick"
+        SHADOWTICK_AI_EXECUTABLE = Join-Path $AiStage "ai-runtime\shadowtick-ai.exe"
+        SHADOWTICK_FFMPEG = Join-Path $FfStage "ffmpeg\ffmpeg.exe"
+        SHADOW_PROBE_REPORT_FILE = $ProbeFile
+    }
+    $previous = @{}
+    try {
+        foreach ($key in $probeEnv.Keys) {
+            $previous[$key] = [Environment]::GetEnvironmentVariable($key)
+            [Environment]::SetEnvironmentVariable($key, $probeEnv[$key])
+        }
+        $proc = Start-Process -FilePath (Join-Path $AppStage "app\ShadowTick.exe") -ArgumentList @("--shadow-self-test", "--shadow-check-packaged-ai", "--json") -WorkingDirectory (Join-Path $AppStage "app") -WindowStyle Hidden -Wait -PassThru
+        $probeExit = $proc.ExitCode
+    } finally {
+        foreach ($key in $previous.Keys) { [Environment]::SetEnvironmentVariable($key, $previous[$key]) }
+    }
     if ($probeExit -ne 0) {
         throw "ShadowTick 无界面自检失败 ($probeExit)"
     }
-    $rawReport = if (Test-Path $ProbeFile) { Get-Content $ProbeFile -Raw } else { "" }
+    $rawReport = if (Test-Path $ProbeFile) { Get-Content $ProbeFile -Raw -Encoding UTF8 } else { "" }
     $parsedReport = $rawReport | ConvertFrom-Json
     if (-not $parsedReport.ok -or $parsedReport.productId -ne "shadowtick" -or $parsedReport.version -ne $Version) {
         throw "ShadowTick 探针 JSON 校验失败: $rawReport"
@@ -114,15 +124,12 @@ try {
 
     if (-not $AppOnly) {
         # Use --store for PyInstaller onefile exe (already compressed) + 1400 MiB split parts!
-        & $ShadowPackExe pack --product shadowtick --version $Version --package ai-runtime --label "本地 AI 对齐引擎（必选）" --input $AiStage --license "ai-runtime/LICENSE" --commit $GitCommit --split-mb 1400 --store --out $OutDir
+        & $ShadowPackExe pack --product shadowtick --version $Version --package ai-runtime --label "本地 AI 对齐引擎（必选）" --input $AiStage --license "ai-runtime/LICENSE" --commit $EngineCommit --split-mb 1400 --store --out $OutDir
         if ($LASTEXITCODE -ne 0) { throw "pack shadowtick ai-runtime failed" }
 
         & $ShadowPackExe pack --product shadowtick --version $Version --package ffmpeg --label "媒体解码组件（必选）" --input $FfStage --license "ffmpeg/LICENSE" --commit $GitCommit --out $OutDir
         if ($LASTEXITCODE -ne 0) { throw "pack shadowtick ffmpeg failed" }
     }
 } finally {
-    if ($CreatedJunction -and (Test-Path $NmPath)) {
-        cmd /c rmdir "`"$NmPath`"" | Out-Null
-    }
     if (Test-Path $StageRoot) { Remove-Item -Recurse -Force $StageRoot }
 }

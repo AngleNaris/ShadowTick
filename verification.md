@@ -201,3 +201,16 @@ Vite PID 30088（5178）、专用 Playwright 会话 `shadowlrc-word-real` PID 41
 - Windows installer: `ShadowTick-Setup-1.1.0.exe`, 1,759,229,764 bytes. SHA-256: `007d6ba8441fa4b14b9671d088c2611c8ebca6f7cfaf3d0f67ff00781bc313fe`. latest.yml version, size and SHA-512 match the installer. Blockmap and SHA256SUMS.txt are supplied as release assets, not source files.
 - Security review found no release-blocking issue. Optional follow-ups are stricter media-path provenance and pinned/checksummed development-time NLTK downloads. Third-party CVE scanning, code-signature validation, clean-system install/uninstall and fresh real-song/GPU/multilingual accuracy benchmarks are outside this pass. The installer is unsigned, and the release notes explicitly state this.
 - Cleanup: the owned browser tab, temporary Vite servers, frozen-runtime test and packaged desktop process exited; ports 4173/4175 were checked free. Test-only profiles, harnesses and packaging scratch are removed after preserving the two screenshots and release artifacts. Existing user media, projects, runtimes and earlier installers are retained.
+
+## 2026-12-12 · ShadowTick 1.1.2 本地修复回归
+
+基线 `aa10aded`。应用与工具两套 TypeScript 检查、`npm test` 13 组、`npm run build` 和 Python unittest 44 项通过。Python 在临时环境补齐 pypinyin 和离线发音资源，未跳过测试。
+
+| 审查项 | 回归证据 |
+| --- | --- |
+| P1-01、09 | `check-runtime.cjs` 覆盖构建清单、摘要、路径和共享环境回退。实际旧 EXE 返回空响应被拒，含 FFmpeg 模块的对照 EXE 返回指定路径。Electron 44 无界面探针正常退出 0，错误引擎退出 1。 |
+| P1-02 至 06 | `check-agent.mjs`、`check-project-state.mjs`、`check-project-browser.mjs` 和 `check-desktop-state.cjs` 覆盖未打轴导出、过期草稿、撤销隔离、190 秒时间标记、播放中保存、事务失败与关闭确认。 |
+| P1-07、08、10、11 | `check-word-ai-bridge.cjs`、`check-model-cancellation.cjs` 和 `check-desktop-state.cjs` 用受控流和进程替身验证迟到输出、EPIPE、取消、等待退出、转换超时与重试。使用实际文件和 SQLite 锁验证同尺寸损坏、摘要校验与安装锁释放。 |
+| P1-12、13 | 浏览器连续切换三个媒体，只复制最后一次解码结果。切工程后旧 Worker 不改写新缓存。真实 FFmpeg 解码中文路径 610 秒 WAV 得到 12,541,600 个单声道样本，未超预算。 |
+
+Chromium 测试使用 100 行合成歌词。整行播放优化前有两次高亮延迟 P95 超过 80 ms，优化后连续两次为 43.2 ms 和 56.5 ms。五档宽度无页面横向溢出。未重新打包、发版或执行真实 GPU 模型推理。KFL 顶栏层级和逐字按钮行等宽布局留给 AGY 实拍复核。

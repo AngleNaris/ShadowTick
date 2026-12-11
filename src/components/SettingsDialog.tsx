@@ -84,7 +84,8 @@ export function SettingsDialog({
   const [themeMode, setThemeModeState] = useState<ThemeMode>(readThemeMode)
   const [accent, setAccentState] = useState(readAccentColor)
   const [accentInput, setAccentInput] = useState(readAccentColor)
-  const modelPackages = modelStatus?.packages ?? MODEL_PREVIEW
+  const modelPackages: DesktopModelStatus['packages'] = modelStatus?.packages ?? MODEL_PREVIEW
+  const installed = modelPackages.filter(item => item.ready || item.corrupt).map(item => item.id)
   const activeTabIndex = SETTINGS_TABS.findIndex(([id]) => id === tab)
   const paneClassName = (paneTab: SettingsTab) => {
     const paneIndex = SETTINGS_TABS.findIndex(([id]) => id === paneTab)
@@ -158,13 +159,13 @@ export function SettingsDialog({
     saveTheme(mode, nextAccent)
   }
 
-  const downloadSelected = async () => {
-    if (!selectedModels.size || !window.shadowtickDesktop) return
+  const installModels = async (ids: string[]) => {
+    if (!ids.length || !window.shadowtickDesktop) return
     setDownloading(true)
     setModelError('')
-    setModelProgress({ progress: 0, message: '正在准备下载', packageId: '' })
+    setModelProgress({ progress: 0, message: '正在校验模型', packageId: '' })
     try {
-      const nextStatus = await window.shadowtickDesktop.downloadModels([...selectedModels])
+      const nextStatus = await window.shadowtickDesktop.downloadModels(ids)
       setModelStatus(nextStatus)
       setSelectedModels(new Set(
         nextStatus.packages
@@ -173,6 +174,7 @@ export function SettingsDialog({
       ))
     } catch (error) {
       setModelError(error instanceof Error ? error.message : String(error))
+      await refreshDesktopState().catch(() => {})
     } finally {
       setDownloading(false)
     }
@@ -289,7 +291,7 @@ export function SettingsDialog({
                     </span>
                     <span className={`model-state ${modelPackage.ready ? 'is-ready' : ''}`}>
                       {modelPackage.ready ? <Check size={14} /> : <CircleOff size={14} />}
-                      {modelPackage.ready ? '已安装' : '未安装'}
+                      {modelPackage.corrupt ? '需修复' : modelPackage.verified ? '已校验' : modelPackage.ready ? '待校验' : '未安装'}
                     </span>
                   </label>
                 ))}
@@ -306,13 +308,16 @@ export function SettingsDialog({
               {modelError ? <p className="settings-error">{modelError}</p> : null}
               <div className="settings-actions">
                 <span title={modelStatus?.modelRoot}>{modelStatus?.modelRoot ?? '仅桌面端可管理模型'}</span>
+                {!downloading && installed.length > 0 && (
+                  <Button onClick={() => void installModels(installed)}>校验并修复</Button>
+                )}
                 <Button
                   variant="solid"
                   icon={<Download size={15} />}
-                  disabled={!selectedModels.size || downloading || !window.shadowtickDesktop}
-                  onClick={() => void downloadSelected()}
+                  disabled={(!downloading && !selectedModels.size) || !window.shadowtickDesktop}
+                  onClick={() => downloading ? void window.shadowtickDesktop?.cancelModelDownload().catch(() => setModelError('取消失败，请重试')) : void installModels([...selectedModels])}
                 >
-                  {downloading ? '正在下载' : '下载所选模型'}
+                  {downloading ? '取消安装' : '下载所选模型'}
                 </Button>
               </div>
             </div>

@@ -32,6 +32,8 @@ foreach ($library in $requiredCudaLibraries) {
     }
 }
 
+$revision = git -C $root rev-parse HEAD
+if ($LASTEXITCODE -ne 0) { throw 'Cannot identify the AI build revision.' }
 & $python -m PyInstaller `
     --noconfirm `
     --clean `
@@ -66,4 +68,6 @@ if (-not (Test-Path -LiteralPath (Join-Path $output 'shadowtick-ai.exe'))) {
     throw 'AI sidecar build did not create shadowtick-ai.exe'
 }
 
+& node (Join-Path $PSScriptRoot 'ai-artifact.cjs') record (Join-Path $output 'shadowtick-ai.exe') $revision
+if ($LASTEXITCODE -ne 0) { throw 'Cannot record AI engine provenance.' }
 Write-Host "AI sidecar created: $output"

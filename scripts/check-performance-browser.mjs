@@ -1,4 +1,5 @@
 // node scripts/check-performance-browser.mjs <installed-playwright-directory> [chromium.exe]
+import { checkProjects } from './check-project-browser.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -7,14 +8,15 @@ import { createServer } from 'vite'
 
 const { chromium } = await import(process.argv[2] ? pathToFileURL(path.resolve(process.argv[2], 'index.mjs')).href : 'playwright')
 const root = path.resolve(import.meta.dirname, '..')
+await fs.mkdir(path.join(root, '.codex'), { recursive: true })
 const temp = await fs.mkdtemp(path.join(root, '.codex/performance-check-'))
-const reportDir = path.join(root, 'output/performance-check')
+const reportDir = path.resolve(process.env.SHADOWTICK_TEST_REPORT_DIR || path.join(root, 'output/performance-check'))
 await fs.mkdir(reportDir, { recursive: true })
 const relative = path.relative(root, temp).replaceAll('\\', '/')
 let server, browserServer, browser
 const report = { startedAt: new Date().toISOString(), nodePid: process.pid, checks: [] }
 try {
-  await fs.writeFile(path.join(temp, 'index.html'), '<div id="root"></div><script type="module" src="./harness.tsx"></script>')
+  await fs.writeFile(path.join(temp, 'index.html'), '<link rel="icon" href="data:,"><div id="root"></div><script type="module" src="./harness.tsx"></script>')
   await fs.writeFile(path.join(temp, 'harness.tsx'), `
 import React, {useState} from 'react'; import {createRoot} from 'react-dom/client';
 import * as storage from '/src/lib/recentSessions';
@@ -23,7 +25,7 @@ import {useWordAiDraft} from '/src/components/useWordAiDraft';
 window.storage=storage;
 window.pending=[]; window.events=new Set(); window.cancelled=[]; window.applied=[];
 window.shadowtickDesktop={alignLyrics:r=>new Promise((resolve,reject)=>window.pending.push({request:r,resolve,reject})),
-onAiProgress:fn=>{window.events.add(fn); return ()=>window.events.delete(fn)}, cancelAlignment:async id=>{window.cancelled.push(id);window.pending.find(p=>p.request.requestId===id)?.reject(new Error('cancelled'))}};
+onAiProgress:fn=>{window.events.add(fn); return ()=>window.events.delete(fn)}, cancelAlignment:async id=>{window.cancelled.push(id);await new Promise(resolve=>window.finishCancel=resolve);window.pending.find(p=>p.request.requestId===id)?.reject(new Error('cancelled'))}};
 window.emit=e=>window.events.forEach(fn=>fn(e));
 function Harness(){
 const [time,setTime]=useState(0),[lines,setLines]=useState([0,1,2].map(i=>({id:String(i),text:'你',startMs:i*1000,endMs:(i+1)*1000,source:'manual'})));
@@ -32,13 +34,14 @@ const ai=useWordAiDraft({lines,selected:lines[0],mediaKey:'test',mediaPath:'C:/t
 return <>{ai.controls}<div id="karaoke"><KaraokePreview line={{id:'k',text:'你',startMs:0,endMs:1000,source:'manual',words:[{id:'w',text:'你',startMs:0,endMs:1000}]}} timeMs={time} playing={false} rate={1} mediaRef={{current:null}}/></div><output>{ai.status}</output></>;
 } createRoot(document.getElementById('root')).render(<Harness/>);
 `)
-  server = await createServer({ root, server: { port: 0, host: '127.0.0.1' }, logLevel: 'error' })
+  server = await createServer({ root, server: { watch: { ignored: ['**/.codex/**'] }, port: 0, host: '127.0.0.1' }, logLevel: 'error' })
   await server.listen()
   const port = server.httpServer.address().port
   const origin = `http://127.0.0.1:${port}`
   browserServer = await chromium.launchServer({ headless: true, args: ['--no-proxy-server'], ...(process.argv[3] ? { executablePath: process.argv[3] } : {}) })
   report.browserPid = browserServer.process().pid
   report.port = port
+  report.browserPort = Number(new URL(browserServer.wsEndpoint()).port)
   console.log(JSON.stringify({ purpose: 'isolated playback/storage/AI UI checks', ...report }))
   await fs.writeFile(path.join(reportDir, 'resources.json'), JSON.stringify(report, null, 2))
   browser = await chromium.connect(browserServer.wsEndpoint())
@@ -124,6 +127,9 @@ return <>{ai.controls}<div id="karaoke"><KaraokePreview line={{id:'k',text:'你'
   assert.equal(await page.evaluate(() => window.applied.length), 1, 'stale row must be skipped')
   await page.getByRole('button', { name: /^生成中/ }).click()
   await page.waitForFunction(() => window.cancelled.length===1)
+  await page.waitForFunction(() => document.querySelector('output').textContent.includes('正在停止'))
+  await page.evaluate(() => window.finishCancel())
+  await page.waitForFunction(() => document.querySelector('output').textContent.includes('已停止'))
   assert.equal(await page.evaluate(() => window.applied.length), 1, 'cancel must retain completed rows')
   report.checks.push({ singleDraft:true, batchStreaming:true, staleResultRejected:true, cancellationPreservesCompleted:true })
 
@@ -173,7 +179,10 @@ return <>{ai.controls}<div id="karaoke"><KaraokePreview line={{id:'k',text:'你'
   await page.waitForFunction(()=>document.querySelector('.export-lyrics-preview .is-active')?.getAttribute('data-line-id')==='row-8')
   report.checks.push({ exportPreviewSeek:true, exportHighlightTransition:'0s' })
   await page.getByRole('button',{name:'精确编辑',exact:true}).click()
+  await page.locator('.precision-lyrics .lyric-row').first().waitFor()
+  await page.waitForFunction(() => !document.documentElement.dataset.stepDirection)
   await page.screenshot({path:path.join(reportDir,'line-editor.png')})
+  await checkProjects(page, origin)
   assert.deepEqual(errors,[])
   report.checks.push({ responsiveWidths:[375,768,1024,1440,1920], pageErrors:errors })
   console.log(JSON.stringify(report.checks,null,2))

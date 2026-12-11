@@ -1,9 +1,11 @@
 const { app, BrowserWindow, dialog, ipcMain, Menu, net, screen, shell } = require('electron')
-const { spawn, spawnSync } = require('node:child_process')
+const { spawn } = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
-const readline = require('node:readline')
+const { runJsonChild, sendIfAlive, watchOwner } = require('./sidecar.cjs')
+const { decodePreview } = require('./preview.cjs')
+const { checkSidecar } = require('./runtime-check.cjs')
 const { resolveDesktopFfmpeg } = require('./ffmpeg.cjs')
 const {
   LATEST_RELEASE_API,
@@ -15,7 +17,8 @@ const projectRoot = path.resolve(__dirname, '..')
 if (process.env.SHADOW_MANAGED_PRODUCT_ID === 'shadowtick' && process.env.APPDATA) {
   app.setPath('userData', path.join(process.env.APPDATA, 'THE SHADOW', 'ShadowTick'))
 }
-const activeSidecars = new Set()
+const activeSidecars = new Map()
+const previews = new Map()
 const alignmentRequests = new Map()
 const DEFAULT_AI_TIMEOUT_MS = 4 * 60 * 60 * 1000
 const DEFAULT_AI_STALL_TIMEOUT_MS = 45 * 60 * 1000
@@ -131,6 +134,8 @@ const AI_MODEL_PACKAGES = [
 }))
 const AI_MODEL_PACKAGE_IDS = new Set(AI_MODEL_PACKAGES.map(({ id }) => id))
 const verifiedModelPackages = new Map()
+const corruptPackages = new Map()
+let downloadOwner
 let activeModelDownload = null
 
 function getAiLogPath() {
@@ -247,8 +252,7 @@ function rememberVerifiedModelPackage(resources, modelPackage) {
 }
 
 function sendAiProgress(webContents, requestId, progress, message) {
-  if (webContents.isDestroyed()) return
-  webContents.send('ai:progress', {
+  sendIfAlive(webContents, 'ai:progress', {
     type: 'progress',
     requestId,
     progress,
@@ -257,8 +261,7 @@ function sendAiProgress(webContents, requestId, progress, message) {
 }
 
 function sendModelProgress(webContents, progress, message, packageId = '') {
-  if (webContents.isDestroyed()) return
-  webContents.send('ai:model-progress', {
+  sendIfAlive(webContents, 'ai:model-progress', {
     progress: Math.max(0, Math.min(100, Math.round(progress))),
     message,
     packageId,
@@ -325,17 +328,24 @@ async function verifyModelPackage(resources, modelPackage, onProgress, signal) {
   }
 
   if (invalid.length) {
+    corruptPackages.set(cacheKey, inspection.signature)
     verifiedModelPackages.delete(cacheKey)
   } else {
+    corruptPackages.delete(cacheKey)
     verifiedModelPackages.set(cacheKey, inspection.signature)
   }
   return { invalid, cached: false }
 }
 
-async function downloadModelFile(entry, destination, onProgress) {
+async function downloadModelFile(entry, destination, onProgress, signal) {
+  signal?.throwIfAborted()
   const partial = `${destination}.part`
   await fs.promises.mkdir(path.dirname(destination), { recursive: true })
-  await fs.promises.rm(destination, { force: true })
+  const existing = await fs.promises.stat(destination).catch(() => null)
+  if (existing?.size === entry.size && await hashFile(destination, undefined, signal) === entry.sha256) {
+    onProgress(entry.size)
+    return
+  }
 
   let partialSize = 0
   try {
@@ -348,7 +358,7 @@ async function downloadModelFile(entry, destination, onProgress) {
     partialSize = 0
   }
   if (partialSize === entry.size) {
-    const partialHash = await hashFile(partial)
+    const partialHash = await hashFile(partial, undefined, signal)
     if (partialHash === entry.sha256) {
       await fs.promises.rename(partial, destination)
       onProgress(entry.size)
@@ -372,7 +382,7 @@ async function downloadModelFile(entry, destination, onProgress) {
     const response = await net.fetch(entry.url, {
       headers,
       redirect: 'follow',
-      signal: controller.signal,
+      signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
     })
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`)
@@ -403,7 +413,7 @@ async function downloadModelFile(entry, destination, onProgress) {
     if (received !== entry.size) {
       throw new Error(`文件尺寸异常：${received} / ${entry.size}`)
     }
-    const actualHash = await hashFile(partial)
+    const actualHash = await hashFile(partial, undefined, signal)
     if (actualHash !== entry.sha256) {
       await fs.promises.rm(partial, { force: true })
       throw new Error('SHA-256 校验失败')
@@ -415,13 +425,14 @@ async function downloadModelFile(entry, destination, onProgress) {
   }
 }
 
-async function downloadModelFileWithRetry(entry, destination, onProgress, onRetry) {
+async function downloadModelFileWithRetry(entry, destination, onProgress, onRetry, signal) {
   let lastError
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
-      await downloadModelFile(entry, destination, onProgress)
+      await downloadModelFile(entry, destination, onProgress, signal)
       return
     } catch (error) {
+      if (signal?.aborted) throw new Error('已取消模型安装')
       lastError = error
       if (attempt < 3) onRetry(attempt + 1)
     }
@@ -429,8 +440,8 @@ async function downloadModelFileWithRetry(entry, destination, onProgress, onRetr
   throw new Error(`模型下载失败：${path.basename(entry.relativePath)} · ${lastError?.message || lastError}`)
 }
 
-function prepareSofaModel(resources, webContents, modelPackage, progressStart, progressSpan) {
-  const sidecar = resolveSidecarCommand()
+async function prepareSofaModel(resources, webContents, modelPackage, progressStart, progressSpan, signal) {
+  const sidecar = await resolveSidecarCommand('prepare', signal)
   if (!fs.existsSync(sidecar.command)) {
     throw new Error('本地 AI 运行时尚未安装。请重新安装 ShadowTick。')
   }
@@ -438,53 +449,19 @@ function prepareSofaModel(resources, webContents, modelPackage, progressStart, p
   const modelEntry = modelPackage.entries.find(({ relativePath }) => relativePath.endsWith('/model.onnx'))
   const outputRoot = path.dirname(path.join(resources.modelRoot, modelEntry.relativePath))
   const prepare = modelPackage.prepare
-  return new Promise((resolve, reject) => {
-    const child = spawn(sidecar.command, [
-      ...sidecar.args,
-      '--prepare-sofa',
-      archive,
-      outputRoot,
-      prepare.modelSha256,
-      prepare.configSha256,
-      prepare.dictionaryMember || '',
-      prepare.dictionarySha256 || '',
-    ], {
-      cwd: sidecar.cwd || path.dirname(sidecar.command),
-      windowsHide: true,
-      env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    activeSidecars.add(child)
-    const output = readline.createInterface({ input: child.stdout })
-    let settled = false
-    let stderr = ''
-    output.on('line', (line) => {
-      let message
-      try { message = JSON.parse(line) } catch { return }
-      if (message.type === 'progress') {
-        sendModelProgress(
-          webContents,
-          progressStart + ((Number(message.progress) || 0) / 100) * progressSpan,
-          message.message,
-          modelPackage.id,
-        )
-      } else if (message.type === 'result') {
-        settled = true
-        resolve()
-      } else if (message.type === 'error') {
-        settled = true
-        reject(new Error(message.message || 'SOFA 模型转换失败'))
-      }
-    })
-    child.stderr.on('data', (chunk) => { stderr = `${stderr}${chunk}`.slice(-8000) })
-    child.on('error', (error) => {
-      if (!settled) { settled = true; reject(error) }
-    })
-    child.on('close', (code) => {
-      activeSidecars.delete(child)
-      output.close()
-      if (!settled) reject(new Error(stderr.trim() || `SOFA 模型转换进程异常退出，代码 ${code}`))
-    })
+  return runJsonChild({
+    command: sidecar.command,
+    args: [...sidecar.args, '--prepare-sofa', archive, outputRoot, prepare.modelSha256,
+      prepare.configSha256, prepare.dictionaryMember || '', prepare.dictionarySha256 || ''],
+    cwd: sidecar.cwd || path.dirname(sidecar.command),
+    env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1' },
+    signal, active: activeSidecars, timeoutMs: 30 * 60_000, stallMs: 10 * 60_000,
+    log: (event, details) => appendAiLog('prepare-' + event, details),
+    onMessage(message) {
+      if (message.type === 'progress') sendModelProgress(webContents,
+        progressStart + ((Number(message.progress) || 0) / 100) * progressSpan,
+        message.message, modelPackage.id)
+    },
   })
 }
 
@@ -493,21 +470,27 @@ function getAiModelStatus() {
   return {
     modelRoot: resources.modelRoot,
     downloading: Boolean(activeModelDownload),
-    packages: AI_MODEL_PACKAGES.map((modelPackage) => ({
-      id: modelPackage.id,
-      name: modelPackage.name,
-      description: modelPackage.description,
-      size: modelPackage.archive
-        ? modelPackage.archive.size + modelPackage.entries.filter(({ url }) => url).reduce((sum, entry) => sum + entry.size, 0)
-        : modelPackage.entries.reduce((sum, entry) => sum + entry.size, 0),
-      ready: inspectModelPackage(resources, modelPackage).invalid.length === 0,
-      required: modelPackage.required,
-      languages: modelPackage.languages,
-    })),
+    packages: AI_MODEL_PACKAGES.map(modelPackage => {
+      const inspection = inspectModelPackage(resources, modelPackage)
+      const corrupt = corruptPackages.get(resources.modelRoot + ':' + modelPackage.id) === inspection.signature
+      return {
+        id: modelPackage.id,
+        name: modelPackage.name,
+        description: modelPackage.description,
+        size: modelPackage.archive
+          ? modelPackage.archive.size + modelPackage.entries.filter(({ url }) => url).reduce((sum, entry) => sum + entry.size, 0)
+          : modelPackage.entries.reduce((sum, entry) => sum + entry.size, 0),
+        ready: !corrupt && inspection.invalid.length === 0,
+        verified: verifiedModelPackages.get(resources.modelRoot + ':' + modelPackage.id) === inspection.signature,
+        corrupt: corrupt && !inspection.invalid.length,
+        required: modelPackage.required,
+        languages: modelPackage.languages,
+      }
+    }),
   }
 }
 
-async function downloadAiModelPackages(ids, webContents) {
+async function downloadAiModelPackages(ids, webContents, signal) {
   if (!Array.isArray(ids) || !ids.length || ids.some((id) => !AI_MODEL_PACKAGE_IDS.has(id))) {
     throw new Error('请选择要下载的模型')
   }
@@ -525,9 +508,10 @@ async function downloadAiModelPackages(ids, webContents) {
     throw error.errcode === 5 ? new Error('另一个进程正在安装模型') : error
   }
   activeModelDownload = (async () => {
+    signal?.throwIfAborted()
     const work = []
     for (const modelPackage of selected) {
-      const verification = await verifyModelPackage(resources, modelPackage)
+      const verification = await verifyModelPackage(resources, modelPackage, undefined, signal)
       if (!verification.invalid.length) continue
       const prepare = Boolean(
         modelPackage.prepare && verification.invalid.some(({ url }) => !url),
@@ -556,6 +540,7 @@ async function downloadAiModelPackages(ids, webContents) {
             )
           },
           (attempt) => sendModelProgress(webContents, totalBytes ? (reportedBytes / totalBytes) * 90 : 0, `下载中断，正在重试 ${attempt} / 3`, modelPackage.id),
+          signal,
         )
         completedBytes += entry.size
         reportedBytes = Math.max(reportedBytes, completedBytes)
@@ -566,18 +551,20 @@ async function downloadAiModelPackages(ids, webContents) {
       const progressStart = 90 + (index / prepareItems.length) * 9
       const progressSpan = 9 / prepareItems.length
       sendModelProgress(webContents, progressStart, `正在准备 ${modelPackage.name}`, modelPackage.id)
-      await prepareSofaModel(resources, webContents, modelPackage, progressStart, progressSpan)
-      await fs.promises.rm(path.join(resources.modelRoot, modelPackage.archive.relativePath), { force: true })
+      await prepareSofaModel(resources, webContents, modelPackage, progressStart, progressSpan, signal)
     }
     for (const { modelPackage } of work) {
-      const verification = await verifyModelPackage(resources, modelPackage)
+      const verification = await verifyModelPackage(resources, modelPackage, undefined, signal)
       if (verification.invalid.length) {
         throw new Error(`${modelPackage.name} 校验失败：${path.basename(verification.invalid[0].relativePath)}`)
       }
       rememberVerifiedModelPackage(resources, modelPackage)
+      if (modelPackage.archive) {
+        await fs.promises.rm(path.join(resources.modelRoot, modelPackage.archive.relativePath), { force: true })
+      }
     }
-    sendModelProgress(webContents, 100, '所选模型已下载并通过校验')
-    return getAiModelStatus()
+    sendModelProgress(webContents, 100, '所选模型已通过校验')
+    return { ...getAiModelStatus(), downloading: false }
   })().finally(() => { lock.close(); activeModelDownload = null })
   return await activeModelDownload
 }
@@ -622,10 +609,14 @@ async function ensureAiModelResources(webContents, requestId, wordMode = false, 
     throw new Error(`缺少 AI 对齐模型：${missing.join('、')}。请在设置 > 模型中下载。`)
   }
   const progressFloor = usedCacheOnly ? 1 : 10
+  const usable = []
+  for (const pkg of AI_MODEL_PACKAGES) {
+    if (!pkg.alignerLanguage || inspectModelPackage(resources, pkg).invalid.length) continue
+    const { invalid } = await verifyModelPackage(resources, pkg, undefined, signal)
+    if (!invalid.length) usable.push(pkg)
+  }
   const sofaModels = Object.fromEntries(
-    AI_MODEL_PACKAGES
-      .filter(({ alignerLanguage }) => alignerLanguage)
-      .filter((modelPackage) => inspectModelPackage(resources, modelPackage).invalid.length === 0)
+    usable
       .map((modelPackage) => {
         const model = modelPackage.entries.find(({ relativePath }) => relativePath.endsWith('/model.onnx'))
         const dictionary = modelPackage.entries.find(({ relativePath }) => relativePath.endsWith('/dictionary.txt'))
@@ -639,21 +630,9 @@ async function ensureAiModelResources(webContents, requestId, wordMode = false, 
   return { resources, progressFloor, sofaModels }
 }
 
-function stopSidecar(child) {
-  if (!child || child.exitCode !== null || child.killed) return
-  if (process.platform === 'win32' && child.pid) {
-    spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], {
-      windowsHide: true,
-      stdio: 'ignore',
-    })
-    return
-  }
-  child.kill('SIGTERM')
-}
-
-function resolveSidecarCommand() {
+async function resolveSidecarCommand(mode = 'align', signal, forceExecutable = false) {
   const root = app.isPackaged ? path.join(process.resourcesPath, 'ai-source') : path.join(projectRoot, 'ai-sidecar')
-  const shared = require('./shared-ai.cjs').sharedAi(root)
+  const shared = !forceExecutable && await require('./shared-ai.cjs').sharedAi(root, mode, signal)
   if (shared) return shared
   const configuredExecutable = process.env.SHADOWTICK_AI_EXECUTABLE
   if (configuredExecutable) return { command: configuredExecutable, args: [] }
@@ -681,8 +660,8 @@ function resolveSidecarCommand() {
 
 async function runAiSidecar(request, webContents, signal) {
   validateAiRequest(request)
-  const sidecar = resolveSidecarCommand()
-  const logPath = getAiLogPath()
+  const sidecar = await resolveSidecarCommand(request.mode, signal)
+  signal?.throwIfAborted()
   if (!fs.existsSync(sidecar.command)) {
     throw new Error('本地 AI 运行时尚未安装。请重新安装 ShadowTick。')
   }
@@ -702,238 +681,77 @@ async function runAiSidecar(request, webContents, signal) {
       process.env[`SHADOWTICK_SOFA_${suffix}_DICTIONARY`] || sofaModels[language]?.dictionary || ''
   }
 
-  return new Promise((resolve, reject) => {
-    appendAiLog('request-start', {
-      requestId: request.requestId,
-      packaged: app.isPackaged,
-      sidecar: sidecar.command,
-      mediaName: path.basename(request.mediaPath),
-      durationMs: request.durationMs,
-      lineCount: request.lines.length,
-      offlineModels: true,
-    })
-
-    const child = spawn(sidecar.command, sidecar.args, {
-      cwd: sidecar.cwd || path.dirname(sidecar.command),
-      windowsHide: true,
-      env: {
-        ...process.env,
-        PYTHONUTF8: '1',
-        PYTHONUNBUFFERED: '1',
-        HF_HUB_OFFLINE: '1',
-        HF_HUB_DISABLE_TELEMETRY: '1',
-        TRANSFORMERS_OFFLINE: '1',
-        SHADOWTICK_WHISPER_MODEL: aiModels.whisperModel,
-        SHADOWTICK_WHISPER_CPU_MODEL: aiModels.whisperModel,
-        SHADOWTICK_SEPARATOR_MODEL_DIR: aiModels.separatorModelDir,
-        SHADOWTICK_SOFA_ONNX: process.env.SHADOWTICK_SOFA_ONNX || sofaEnvironment.SHADOWTICK_SOFA_ZH_ONNX,
-        ...sofaEnvironment,
-      },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
-    activeSidecars.add(child)
-    const output = readline.createInterface({ input: child.stdout })
-    let settled = false
-    let stderr = ''
-    const mapSidecarProgress = (progress) => (
-      progressFloor + Math.round((progress / 99) * (99 - progressFloor))
-    )
-    let displayedProgress = progressFloor
-    let progressTarget = displayedProgress
-    let progressCeiling = mapSidecarProgress(4)
-    let progressMessage = '正在初始化离线 AI 引擎 · 首次加载模型可能需要较长时间'
-    let timeout
-    let stallTimeout
-    const stageCeiling = (progress) => {
-      if (progress < 5) return 4
-      if (progress < 38) return 37
-      if (progress < 48) return 47
-      if (progress < 78) return 77
-      if (progress < 88) return 87
-      if (progress < 98) return 97
-      return 99
-    }
-    const sendProgress = () => sendAiProgress(
-      webContents,
-      request.requestId,
-      displayedProgress,
-      progressMessage,
-    )
-    sendProgress()
-    const progressTimer = setInterval(() => {
-      if (settled) return
-      const limit = Math.max(progressTarget, progressCeiling)
-      if (displayedProgress >= limit) return
-      displayedProgress = Math.min(limit, displayedProgress + 1)
-      sendProgress()
-    }, 650)
-    const stopProgress = () => clearInterval(progressTimer)
-    const configuredTimeout = Number(process.env.SHADOWTICK_AI_TIMEOUT_MS)
-    const timeoutMs = (
-      Number.isFinite(configuredTimeout) && configuredTimeout > 0
-        ? configuredTimeout
-        : DEFAULT_AI_TIMEOUT_MS
-    )
-    const configuredStallTimeout = Number(process.env.SHADOWTICK_AI_STALL_TIMEOUT_MS)
-    const stallTimeoutMs = (
-      Number.isFinite(configuredStallTimeout) && configuredStallTimeout > 0
-        ? configuredStallTimeout
-        : DEFAULT_AI_STALL_TIMEOUT_MS
-    )
-    const rejectForTimeout = (message) => {
-      if (settled) return
-      settled = true
-      stopProgress()
-      stopSidecar(child)
-      appendAiLog('request-timeout', {
-        requestId: request.requestId,
-        message,
-      })
-      reject(new Error(`${message}（诊断日志：${logPath}）`))
-    }
-    const resetStallTimeout = () => {
-      clearTimeout(stallTimeout)
-      stallTimeout = setTimeout(
-        () => rejectForTimeout('AI 对齐长时间没有产生新结果，已停止本地推理进程'),
-        stallTimeoutMs,
-      )
-    }
-    timeout = setTimeout(
-      () => rejectForTimeout('AI 对齐超过最长运行时间，已停止本地推理进程'),
-      timeoutMs,
-    )
-    resetStallTimeout()
-    const stopOnDestroyed = () => stopSidecar(child)
-    const cancel = () => rejectForTimeout('AI 对齐已取消')
-    signal?.addEventListener('abort', cancel, { once: true })
-    webContents.once('destroyed', stopOnDestroyed)
-
-    child.stderr.on('data', (chunk) => {
-      const text = chunk.toString()
-      stderr = `${stderr}${text}`.slice(-8000)
-      resetStallTimeout()
-      appendAiLog('sidecar-stderr', {
-        requestId: request.requestId,
-        text: text.slice(-4000),
-      })
-    })
-
-    output.on('line', (line) => {
-      resetStallTimeout()
-      let message
-      try {
-        message = JSON.parse(line)
-      } catch {
-        appendAiLog('sidecar-output', {
-          requestId: request.requestId,
-          text: line.slice(-4000),
-        })
-        return
-      }
-      if (message.requestId !== request.requestId) return
-      appendAiLog(`sidecar-${message.type || 'message'}`, {
-        requestId: request.requestId,
-        progress: message.progress,
-        message: message.message,
-        details: message.details,
-        backend: message.backend,
-        warnings: message.warnings,
-      })
+  const timeout = (value, fallback) => Number.isFinite(+value) && +value > 0 ? +value : fallback
+  const requestId = request.requestId
+  const log = (event, data) => appendAiLog('sidecar-' + event, { requestId, ...data })
+  log('start', { sidecar: sidecar.command, lineCount: request.lines.length })
+  const result = await runJsonChild({
+    ...sidecar, cwd: sidecar.cwd || path.dirname(sidecar.command),
+    signal, active: activeSidecars, requestId, log,
+    input: { ...request, command: 'align' },
+    timeoutMs: timeout(process.env.SHADOWTICK_AI_TIMEOUT_MS, DEFAULT_AI_TIMEOUT_MS),
+    stallMs: timeout(process.env.SHADOWTICK_AI_STALL_TIMEOUT_MS, DEFAULT_AI_STALL_TIMEOUT_MS),
+    env: {
+      ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1',
+      HF_HUB_OFFLINE: '1', HF_HUB_DISABLE_TELEMETRY: '1', TRANSFORMERS_OFFLINE: '1',
+      SHADOWTICK_WHISPER_MODEL: aiModels.whisperModel,
+      SHADOWTICK_WHISPER_CPU_MODEL: aiModels.whisperModel,
+      SHADOWTICK_SEPARATOR_MODEL_DIR: aiModels.separatorModelDir,
+      SHADOWTICK_SOFA_ONNX: process.env.SHADOWTICK_SOFA_ONNX || sofaEnvironment.SHADOWTICK_SOFA_ZH_ONNX,
+      ...sofaEnvironment,
+    },
+    onMessage(message) {
+      if (signal?.aborted) return
       if (message.type === 'progress') {
-        const rawProgress = Math.max(
-          1,
-          Math.min(99, Math.round(Number(message.progress) || 1)),
-        )
-        const nextProgress = mapSidecarProgress(rawProgress)
-        progressTarget = Math.max(progressTarget, nextProgress)
-        progressCeiling = Math.max(
-          progressCeiling,
-          mapSidecarProgress(stageCeiling(rawProgress)),
-        )
-        progressMessage = message.message || progressMessage
-        sendProgress()
-        return
-      }
-      if (message.type === 'word-result' && request.mode === 'word') {
-        webContents.send('ai:progress', {
-          requestId: request.requestId,
-          progress: displayedProgress,
-          message: '本行逐字结果已生成',
+        const value = Math.max(0, Math.min(99, Number(message.progress) || 0))
+        sendAiProgress(webContents, requestId, progressFloor + Math.round(value * (99 - progressFloor) / 99), message.message)
+      } else if (message.type === 'word-result' && request.mode === 'word') {
+        sendIfAlive(webContents, 'ai:progress', {
+          requestId, progress: progressFloor, message: '本行逐字结果已生成',
           wordResult: { id: message.id, words: message.words },
         })
-        return
       }
-      if (message.type === 'result') {
-        settled = true
-        stopProgress()
-        clearTimeout(timeout)
-        clearTimeout(stallTimeout)
-        resolve({
-          aligned: message.aligned,
-          words: message.words,
-          results: message.results,
-          failures: message.failures,
-          backend: message.backend,
-          language: message.language,
-          warnings: message.warnings || [],
+    },
+  })
+  const { aligned, words, results, failures, backend, language, warnings = [] } = result
+  return { aligned, words, results, failures, backend, language, warnings }
+}
+
+function protectUnsavedEdits(window) {
+  let closing = false, approved = false
+  window.on('close', async event => {
+    if (approved || window.webContents.isDestroyed()) return
+    event.preventDefault()
+    if (closing) return
+    closing = true
+    try {
+      const contents = window.webContents
+      const id = crypto.randomUUID()
+      const saved = await new Promise(resolve => {
+        const done = result => {
+          clearTimeout(timer)
+          ipcMain.removeListener('app:flushed', receive)
+          resolve(result)
+        }
+        const receive = (event, token, ok) => {
+          if (event.sender === contents && token === id) done(ok === true)
+        }
+        const timer = setTimeout(() => done(false), 15000)
+        ipcMain.on('app:flushed', receive)
+        if (!sendIfAlive(contents, 'app:flush', id)) done(false)
+      })
+      if (window.isDestroyed()) return
+      if (!saved) {
+        const { response } = await dialog.showMessageBox(window, {
+          type: 'warning', message: '无法确认最近记录已保存',
+          detail: '返回编辑器重试或另存工程，直接退出可能丢失修改。',
+          buttons: ['返回编辑器', '放弃修改并退出'], defaultId: 0, cancelId: 0,
         })
-        return
+        if (response !== 1) return
       }
-      if (message.type === 'error') {
-        settled = true
-        stopProgress()
-        clearTimeout(timeout)
-        clearTimeout(stallTimeout)
-        reject(
-          new Error(
-            `${message.message || '本地 AI 对齐失败'}（诊断日志：${logPath}）`,
-          ),
-        )
-      }
-    })
-
-    child.on('error', (error) => {
-      stopProgress()
-      clearTimeout(timeout)
-      clearTimeout(stallTimeout)
-      appendAiLog('sidecar-spawn-error', {
-        requestId: request.requestId,
-        message: error.message,
-      })
-      if (!settled) {
-        settled = true
-        reject(new Error(`${error.message}（诊断日志：${logPath}）`))
-      }
-    })
-    child.on('close', (code, exitSignal) => {
-      stopProgress()
-      clearTimeout(timeout)
-      clearTimeout(stallTimeout)
-      activeSidecars.delete(child)
-      webContents.removeListener('destroyed', stopOnDestroyed)
-      signal?.removeEventListener('abort', cancel)
-      output.close()
-      appendAiLog('sidecar-close', {
-        requestId: request.requestId,
-        code,
-        signal: exitSignal,
-        settled,
-        stderr: stderr.trim().slice(-4000),
-      })
-      if (!settled) {
-        settled = true
-        reject(
-          new Error(
-            `${
-              stderr.trim() ||
-              `本地 AI 进程异常退出${code === null ? '' : `，代码 ${code}`}`
-            }（诊断日志：${logPath}）`,
-          ),
-        )
-      }
-    })
-
-    child.stdin.end(`${JSON.stringify({ command: 'align', ...request })}\n`)
+      approved = true
+      if (!window.isDestroyed()) window.close()
+    } finally { closing = false }
   })
 }
 
@@ -961,6 +779,7 @@ function createWindow() {
     },
   })
 
+  protectUnsavedEdits(window)
   window.setMenuBarVisibility(false)
   window.once('ready-to-show', () => window.show())
   const devUrl = process.env.SHADOWTICK_DEV_URL
@@ -989,7 +808,7 @@ function emitProbeReport(payload) {
   }
 }
 
-function runShadowProbeIfRequested() {
+async function runShadowProbeIfRequested() {
   const isVersion = process.argv.includes('--shadow-version')
   const isSelfTest = process.argv.includes('--shadow-self-test')
   if (!isVersion && !isSelfTest) return false
@@ -1007,13 +826,15 @@ function runShadowProbeIfRequested() {
     return true
   }
 
-  const sidecar = resolveSidecarCommand()
-  const sidecarOk = Boolean(sidecar.command && fs.existsSync(sidecar.command))
-
-  const ffmpegOk = Boolean(resolveDesktopFfmpeg({
+  const forced = process.argv.includes('--shadow-check-packaged-ai')
+  const sidecar = await resolveSidecarCommand('align', undefined, forced)
+  const expected = resolveDesktopFfmpeg({
     cwd: sidecar.cwd || path.dirname(sidecar.command),
     bundleRoots: app.isPackaged ? [process.resourcesPath] : [path.join(projectRoot, 'build'), projectRoot],
-  }))
+  })
+  const checked = await checkSidecar(sidecar, expected, forced ? process.env.SHADOWTICK_FFMPEG : undefined)
+  const sidecarOk = checked.ok
+  const ffmpegOk = Boolean(expected && checked.ok)
 
   let modelDirOk = false
   let modelsMissing = false
@@ -1034,7 +855,7 @@ function runShadowProbeIfRequested() {
     version,
     ok: allOk,
     checks: [
-      { id: 'ai-sidecar', ok: sidecarOk },
+      { id: 'ai-sidecar', ok: sidecarOk, message: checked.message },
       { id: 'ffmpeg', ok: ffmpegOk },
       { id: 'model-dir', ok: modelDirOk },
       { id: 'offline-models', ok: true, optionalMissing: modelsMissing },
@@ -1075,7 +896,7 @@ app.whenReady().then(async () => {
     }
     return
   }
-  if (runShadowProbeIfRequested()) return
+  if (await runShadowProbeIfRequested()) return
   Menu.setApplicationMenu(null)
   ipcMain.handle('app:get-info', () => ({
     name: 'ShadowTick',
@@ -1091,9 +912,47 @@ app.whenReady().then(async () => {
     return shell.openExternal(RELEASES_URL)
   })
   ipcMain.handle('ai:get-model-status', () => getAiModelStatus())
-  ipcMain.handle('ai:download-models', async (event, ids) => (
-    await downloadAiModelPackages(ids, event.sender)
-  ))
+  ipcMain.handle('ai:download-models', async (event, ids) => {
+    if (downloadOwner) throw new Error('已有模型正在下载')
+    const controller = new AbortController()
+    downloadOwner = { contents: event.sender, controller }
+    const release = watchOwner(event.sender, controller)
+    try { return await downloadAiModelPackages(ids, event.sender, controller.signal) }
+    finally { release(); downloadOwner = null }
+  })
+  ipcMain.handle('ai:cancel-download', async event => {
+    if (downloadOwner?.contents !== event.sender) return
+    downloadOwner.controller.abort()
+    await activeModelDownload?.catch(() => {})
+  })
+  ipcMain.handle('media:decode', async (event, id, file, seconds) => {
+    const owner = event.sender
+    if (typeof file !== 'string' || !path.isAbsolute(file)) throw new Error('请重新关联媒体')
+    const previous = previews.get(owner)
+    previous?.controller.abort()
+    const controller = new AbortController()
+    const release = watchOwner(owner, controller)
+    const pending = (async () => {
+      await previous?.pending.catch(() => {})
+      controller.signal.throwIfAborted()
+      const ffmpeg = resolveDesktopFfmpeg({
+        cwd: projectRoot,
+        bundleRoots: app.isPackaged ? [process.resourcesPath] : [path.join(projectRoot, 'build'), projectRoot],
+      })
+      if (!ffmpeg) throw new Error('长音频分析需要 FFmpeg，请在管理器中修复媒体组件')
+      return decodePreview(ffmpeg, file, seconds, controller.signal)
+    })()
+    previews.set(owner, { id, controller, pending })
+    try { return await pending }
+    finally {
+      release()
+      if (previews.get(owner)?.controller === controller) previews.delete(owner)
+    }
+  })
+  ipcMain.handle('media:cancel', (event, id) => {
+    const job = previews.get(event.sender)
+    if (job?.id === id) job.controller.abort()
+  })
   ipcMain.handle('media:select-file', async () => {
     const result = await dialog.showOpenDialog({
       properties: ['openFile'],
@@ -1122,11 +981,13 @@ app.whenReady().then(async () => {
     const key = `${event.sender.id}:${request.requestId}`
     if ([...alignmentRequests.keys()].some(id => id.startsWith(`${event.sender.id}:`))) throw new Error('已有 AI 对齐正在运行，请等待完成或取消')
     const controller = new AbortController()
-    alignmentRequests.set(key, controller)
+    const release = watchOwner(event.sender, controller)
+    const pending = runAiSidecar(request, event.sender, controller.signal)
+    alignmentRequests.set(key, { controller, pending })
     try {
-      return await runAiSidecar(request, event.sender, controller.signal)
+      return await pending
     } catch (error) {
-      if (request.mode === 'word' || controller.signal.aborted) throw error
+      if (request.mode === 'word' || controller.signal.aborted || event.sender.isDestroyed()) throw error
       const message = error instanceof Error ? error.message : String(error)
       const owner = BrowserWindow.fromWebContents(event.sender)
       const options = {
@@ -1141,11 +1002,14 @@ app.whenReady().then(async () => {
       else await dialog.showMessageBox(options)
       throw error
     } finally {
+      release()
       alignmentRequests.delete(key)
     }
   })
-  ipcMain.handle('ai:cancel-alignment', (event, requestId) => {
-    alignmentRequests.get(`${event.sender.id}:${requestId}`)?.abort()
+  ipcMain.handle('ai:cancel-alignment', async (event, requestId) => {
+    const job = alignmentRequests.get(`${event.sender.id}:${requestId}`)
+    job?.controller.abort()
+    await job?.pending.catch(() => {})
   })
   createWindow()
   app.on('activate', () => {
@@ -1157,6 +1021,20 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()
 })
 
-app.on('before-quit', () => {
-  for (const child of activeSidecars) stopSidecar(child)
+// Windows are already closed here. Keep the event loop alive until owned jobs release their handles.
+let draining = false
+app.on('will-quit', event => {
+  const jobs = [...alignmentRequests.values(), ...previews.values()]
+  if (!jobs.length && !activeModelDownload && !activeSidecars.size) return
+  event.preventDefault()
+  if (draining) return
+  draining = true
+  const exits = [...activeSidecars.keys()].map(child => new Promise(resolve => child.once('close', resolve)))
+  for (const job of jobs) job.controller.abort()
+  downloadOwner?.controller.abort()
+  for (const abort of activeSidecars.values()) abort()
+  Promise.allSettled([...exits, ...jobs.map(job => job.pending), activeModelDownload]).then(() => {
+    draining = false
+    app.quit()
+  })
 })
