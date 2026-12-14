@@ -15,6 +15,9 @@ from pykakasi import kakasi
 import textgrid
 import yaml
 
+from .matching import sanitize_monotonic_alignments
+from .phonetics import preprocess_lyric_line
+
 
 MIN_SOFA_CONFIDENCE = 0.35
 MAX_RANGE_DURATION_MS = 120_000
@@ -346,8 +349,10 @@ def _build_alignment_ranges(
                 continue
 
             tokens_by_line = tuple(
-                _to_sofa_tokens(
-                    str(lines[index].get("text", "")),
+                ()
+                if (prepared := preprocess_lyric_line(str(lines[index].get("text", "")))).is_metadata
+                else _to_sofa_tokens(
+                    prepared.core,
                     dictionary_words,
                     language,
                 )
@@ -424,8 +429,8 @@ def _read_sofa_alignments(
         anchor = (anchors_by_id or {}).get(line_id)
         if anchor is not None:
             if (
-                abs(start_ms - int(anchor["startMs"])) > 2_500
-                or abs(end_ms - int(anchor["endMs"])) > 2_500
+                abs(start_ms - int(anchor["startMs"])) > 3_500
+                or abs(end_ms - int(anchor["endMs"])) > 5_000
             ):
                 return []
         results.append(
@@ -585,21 +590,26 @@ def refine_with_sofa(
         warnings.append(f"{skipped_lines} 行超出安全锚点区间，已保留为未打轴状态")
     if rejected_ranges:
         warnings.append(f"{rejected_ranges} 个 SOFA 区间未通过质量门，未写入其低质量结果")
-    rejected_lines = max(0, len(lines) - len(accepted))
+    vocal_line_count = sum(
+        not preprocess_lyric_line(str(line.get("text", ""))).is_metadata
+        for line in lines
+    )
+    rejected_lines = max(0, vocal_line_count - len(accepted))
     if rejected_lines:
         warnings.append(f"{rejected_lines} 行未通过可信度检查，保留给手动打轴")
 
-    line_order = {str(line["id"]): index for index, line in enumerate(lines)}
-    ordered_results = sorted(
-        accepted.values(),
-        key=lambda item: line_order.get(str(item["id"]), len(lines)),
+    sanitized = sanitize_monotonic_alignments(
+        lines,
+        list(accepted.values()),
+        duration_ms=duration_ms if duration_ms > 0 else None,
     )
-    for index in range(len(ordered_results) - 1):
-        current = ordered_results[index]
-        following = ordered_results[index + 1]
-        if current["endMs"] > following["startMs"]:
-            current["endMs"] = max(
-                current["startMs"] + 120,
-                following["startMs"],
-            )
+    ordered_results = [
+        {
+            "id": str(item["id"]),
+            "startMs": int(item["startMs"]),
+            "endMs": int(item["endMs"]),
+            "confidence": float(item["confidence"]),
+        }
+        for item in sanitized
+    ]
     return ordered_results, warnings, True

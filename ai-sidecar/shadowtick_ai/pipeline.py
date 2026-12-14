@@ -13,7 +13,13 @@ from pathlib import Path
 from typing import Callable
 
 from .ffmpeg import _resolve_ffmpeg
-from .matching import TimedWord, find_trusted_anchors
+from .matching import (
+    TimedWord,
+    backfill_unmatched_intervals,
+    find_trusted_anchors,
+    sanitize_monotonic_alignments,
+)
+from .phonetics import detect_dominant_script
 from .sofa import refine_with_sofa
 
 
@@ -563,7 +569,7 @@ def align_request(request: dict, emit: Emitter) -> dict:
     request_id = str(request.get("requestId", ""))
     media_path = Path(str(request.get("mediaPath", ""))).expanduser()
     lines = request.get("lines")
-    duration_ms = int(request.get("durationMs") or 0)
+    duration_ms = int(float(request.get("durationMs") or 0))
 
     if not media_path.is_file():
         raise ValueError("媒体文件路径无效，无法启动桌面 AI 对齐")
@@ -639,13 +645,17 @@ def align_request(request: dict, emit: Emitter) -> dict:
 
         if not words:
             raise RuntimeError("歌声识别未返回任何可用文字")
-        _progress(emit, request_id, 78, "正在筛选可信的歌词锚点…")
-        anchors = find_trusted_anchors(lines, words)
+        _progress(emit, request_id, 78, "正在执行多层检索与全局单调锚点对齐…")
+        anchors = find_trusted_anchors(
+            lines,
+            words,
+            duration_ms=duration_ms if duration_ms > 0 else None,
+        )
         _progress(
             emit,
             request_id,
             82,
-            f"已识别 {len(words)} 个词 · 找到 {len(anchors)} 个可信锚点",
+            f"已识别 {len(words)} 个词 · 锁定 {len(anchors)} 个单调锚点",
         )
         activity_start_ms = max(
             0,
@@ -656,13 +666,16 @@ def align_request(request: dict, emit: Emitter) -> dict:
             round(max(word.end for word in words) * 1000) + 5_000,
         )
 
-        if language in {"zh", "en", "ja", "ko"}:
+        alignment_language = language or detect_dominant_script(
+            [str(line.get("text", "")) for line in lines]
+        )
+        if alignment_language in {"zh", "en", "ja", "ko"}:
             language_label = {
                 "zh": "普通话",
                 "en": "英语",
                 "ja": "日语",
                 "ko": "韩语",
-            }[language]
+            }[alignment_language]
             _progress(
                 emit,
                 request_id,
@@ -679,12 +692,12 @@ def align_request(request: dict, emit: Emitter) -> dict:
                     ffmpeg,
                     activity_start_ms,
                     activity_end_ms,
-                    language=language,
+                    language=alignment_language,
                 )
             except Exception as error:
                 raise RuntimeError(f"强制对齐阶段失败：{error}") from error
         else:
-            _progress(emit, request_id, 88, "正在整理多语种字符锚点…")
+            _progress(emit, request_id, 88, "正在整理多语种全局单调对齐…")
             refined = [
                 {
                     "id": str(anchor["id"]),
@@ -698,6 +711,29 @@ def align_request(request: dict, emit: Emitter) -> dict:
                 "Whisper 未找到足够可信的歌词字符锚点，未生成错误时间码"
             ]
             used_sofa = False
+
+        if len(refined) >= 2:
+            backfilled = backfill_unmatched_intervals(
+                lines,
+                refined,
+                words,
+                duration_ms=duration_ms if duration_ms > 0 else None,
+            )
+        else:
+            backfilled = sanitize_monotonic_alignments(
+                lines,
+                refined,
+                duration_ms=duration_ms if duration_ms > 0 else None,
+            )
+        refined = [
+            {
+                "id": str(item["id"]),
+                "startMs": int(item["startMs"]),
+                "endMs": int(item["endMs"]),
+                "confidence": float(item["confidence"]),
+            }
+            for item in backfilled
+        ]
         warnings.extend(sofa_warnings)
 
         _progress(emit, request_id, 98, "正在整理 AI 对齐草稿…")
@@ -708,10 +744,10 @@ def align_request(request: dict, emit: Emitter) -> dict:
         )
         backend_parts = [
             separator_backend,
-            f"faster-whisper-{whisper_backend}-{language or 'auto'}-character-anchors",
+            f"faster-whisper-{whisper_backend}-{language or 'auto'}-global-dp-anchors",
         ]
         if used_sofa:
-            backend_parts.append(f"sofa-{language}")
+            backend_parts.append(f"sofa-{alignment_language}")
         return {
             "aligned": refined,
             "backend": "+".join(backend_parts),
