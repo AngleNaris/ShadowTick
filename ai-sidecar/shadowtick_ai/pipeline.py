@@ -693,6 +693,7 @@ def align_request(request: dict, emit: Emitter) -> dict:
                     activity_start_ms,
                     activity_end_ms,
                     language=alignment_language,
+                    words=words,
                 )
             except Exception as error:
                 raise RuntimeError(f"强制对齐阶段失败：{error}") from error

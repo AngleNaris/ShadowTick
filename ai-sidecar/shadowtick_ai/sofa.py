@@ -3,20 +3,23 @@ from __future__ import annotations
 import contextlib
 import csv
 import importlib.util
+import math
 import os
 import re
 import subprocess
 import sys
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 from pypinyin import Style, lazy_pinyin
 from pykakasi import kakasi
 import textgrid
 import yaml
 
-from .matching import sanitize_monotonic_alignments
-from .phonetics import preprocess_lyric_line
+from .matching import TimedWord, sanitize_monotonic_alignments
+from .phonetics import detect_dominant_script, preprocess_lyric_line
 
 
 MIN_SOFA_CONFIDENCE = 0.35
@@ -54,6 +57,7 @@ class _AlignmentRange:
     end_ms: int
     line_indexes: tuple[int, ...]
     tokens_by_line: tuple[tuple[str, ...], ...]
+    unreliable_index: int | None = None
 
 
 def _to_pinyin_tokens(text: str, dictionary_words: set[str]) -> tuple[str, ...]:
@@ -373,14 +377,95 @@ def _build_alignment_ranges(
     return ranges, skipped_lines
 
 
+def _phrase_windows(
+    ranges: list[_AlignmentRange],
+    anchors: list[dict],
+    words: list[TimedWord],
+    duration_ms: int,
+) -> list[_AlignmentRange]:
+    """Keep neighbouring syllables in context without forcing words across a music break."""
+    by_index = {a["lineIndex"]: a for a in anchors}
+    tokens = {
+        index: group for window in ranges
+        for index, group in zip(window.line_indexes, window.tokens_by_line) if group
+    }
+    bounds = {i: w for w in ranges for i in w.line_indexes}
+    resume = {}
+    ordered = sorted(by_index)
+    for left, right in zip(ordered, ordered[1:]):
+        before, after = by_index[left], by_index[right]
+        if not 2 <= right - left <= 6 or after["confidence"] >= 0.6:
+            continue
+        # A partial match beginning with a single stretched ASR token can place
+        # every preceding missing line in the interlude. Recover the block as a unit.
+        if after["endMs"] - after["startMs"] < 10_000 or not all(
+            i in tokens for i in range(left + 1, right + 1)
+        ):
+            continue
+        local = [w for w in words if before["endMs"] <= round(w.start * 1000) < after["endMs"]]
+        if local and round(local[0].start * 1000) - before["endMs"] >= 8_000 and any(
+            w.end - w.start >= 6 and abs(round(w.start * 1000) - after["startMs"]) <= 500
+            for w in local
+        ):
+            resume[left + 1] = (round(local[0].start * 1000) - 750, right)
+
+    windows = []
+    for i in tokens:
+        if windows and i <= windows[-1].line_indexes[-1]:
+            continue
+        start = max(0, by_index[i]["startMs"] - 1_500) if i in by_index else bounds[i].start_ms
+        start, unreliable = resume.get(i, (start, None))
+        last = i
+        while last + 1 in tokens and last + 1 not in resume and last - i + 1 < MAX_RANGE_LINES:
+            nxt = by_index.get(last + 1)
+            if nxt and last in by_index and nxt["startMs"] - by_index[last]["endMs"] > 7_000:
+                break
+            end = nxt["endMs"] + 1_500 if nxt else bounds[last + 1].end_ms
+            if end - start > 60_000:
+                break
+            last += 1
+        end = min(duration_ms, by_index[last]["endMs"] + 1_500) if last in by_index else bounds[last].end_ms
+        indexes = tuple(range(i, last + 1))
+        if 300 <= end - start <= MAX_RANGE_DURATION_MS:
+            windows.append(_AlignmentRange(
+                f"phrase-{len(windows):04d}", start, end, indexes,
+                tuple(tokens[k] for k in indexes), unreliable,
+            ))
+    return windows
+
+
+def _frame_rms(path: Path) -> np.ndarray:
+    # _extract_segment produces mono PCM. Measure the separated vocal, not the mix.
+    with wave.open(str(path), "rb") as audio:
+        if audio.getnchannels() != 1 or audio.getsampwidth() != 2:
+            return np.empty(0)
+        frame = audio.getframerate() // 50
+        samples = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2")
+    frames = samples[:len(samples) // frame * frame].reshape(-1, frame)
+    return np.sqrt(np.mean(np.square(frames, dtype=np.float32), axis=1))
+
+
+def _vocal_restart(levels: np.ndarray) -> int | None:
+    """Find a sustained attack after a trough inside an overlong first syllable."""
+    if len(levels) < 50:
+        return None
+    loud = levels > max(100, np.percentile(levels, 90) / 3)
+    for i in range(20, len(loud) - 5):
+        if loud[i] and not loud[i - 20:i].any() and loud[i:i + 6].sum() >= 5:
+            return i * 20
+    return None
+
+
 def _read_sofa_alignments(
     alignment_range: _AlignmentRange,
     segment_dir: Path,
     confidence: float,
     lines: list[dict],
     anchors_by_id: dict[str, dict] | None = None,
+    *,
+    refine_onsets: bool = False,
 ) -> list[dict]:
-    if confidence < MIN_SOFA_CONFIDENCE:
+    if not math.isfinite(confidence) or not MIN_SOFA_CONFIDENCE <= confidence <= 1:
         return []
 
     grid_path = segment_dir / "TextGrid" / f"{alignment_range.name}.TextGrid"
@@ -396,13 +481,15 @@ def _read_sofa_alignments(
         for interval in getattr(word_tier, "intervals", [])
         if interval.mark.strip().upper() not in {"", "SP", "AP"}
     ]
-    expected_count = sum(map(len, alignment_range.tokens_by_line))
-    if len(intervals) != expected_count:
+    expected = [token for group in alignment_range.tokens_by_line for token in group]
+    if [interval.mark.strip() for interval in intervals] != expected:
         return []
 
     results: list[dict] = []
     interval_index = 0
     previous_start = -1
+    previous_end = -1
+    levels = None
     mappable_line_count = sum(bool(tokens) for tokens in alignment_range.tokens_by_line)
     for line_index, tokens in zip(
         alignment_range.line_indexes,
@@ -427,12 +514,26 @@ def _read_sofa_alignments(
         previous_start = start_ms
         line_id = str(lines[line_index]["id"])
         anchor = (anchors_by_id or {}).get(line_id)
-        if anchor is not None:
-            if (
-                abs(start_ms - int(anchor["startMs"])) > 3_500
-                or abs(end_ms - int(anchor["endMs"])) > 5_000
-            ):
-                return []
+        if anchor is not None and line_index != alignment_range.unreliable_index:
+            delta = start_ms - int(anchor["startMs"])
+            if abs(delta) > 3_500 or abs(end_ms - int(anchor["endMs"])) > 5_000:
+                if not refine_onsets:
+                    return []
+                # A bad final syllable in one line must not discard its neighbours.
+                previous_end = end_ms
+                continue
+            if refine_onsets:
+                first = line_intervals[0]
+                if delta < 0 and 1.0 <= first.maxTime - first.minTime <= 3.0:
+                    if levels is None:
+                        levels = _frame_rms(segment_dir / f"{alignment_range.name}.wav")
+                    restart = _vocal_restart(levels[round(first.minTime * 50):round(first.maxTime * 50)])
+                    if restart is not None:
+                        start_ms += restart
+                elif start_ms == previous_end and anchor["confidence"] >= 0.7:
+                    # Legato has no measured pause: keep both timing estimates.
+                    start_ms = round((start_ms + anchor["startMs"]) / 2)
+        previous_end = end_ms
         results.append(
             {
                 "id": line_id,
@@ -489,6 +590,198 @@ def _resolve_sofa_model(language: str):
     return sofa_root, sofa_onnx, dictionary, g2p, dictionary_words
 
 
+def _infer_ranges(
+    ranges: list[_AlignmentRange],
+    segment_dir: Path,
+    ffmpeg: str,
+    vocal_path: Path,
+    sofa_root: Path,
+    sofa_onnx: Path,
+    dictionary: Path | None,
+    g2p: str,
+    runtime: dict | None = None,
+) -> dict[str, float]:
+    segment_dir.mkdir(parents=True, exist_ok=True)
+    for window in ranges:
+        _extract_segment(
+            ffmpeg, vocal_path, segment_dir / f"{window.name}.wav",
+            window.start_ms, window.end_ms,
+        )
+        tokens = [token for group in window.tokens_by_line for token in group]
+        (segment_dir / f"{window.name}.lab").write_text(" ".join(tokens), encoding="utf-8")
+
+    _run_sofa_inference(sofa_root, sofa_onnx, segment_dir.parent, dictionary, g2p, runtime)
+    confidence_path = segment_dir / "confidence" / "confidence.csv"
+    if not confidence_path.is_file():
+        return {}
+    with confidence_path.open(encoding="utf-8", newline="") as handle:
+        return {row["name"]: float(row["confidence"]) for row in csv.DictReader(handle)}
+
+
+def _split_repetitions(
+    window: _AlignmentRange,
+    coarse: list[dict],
+    wav_path: Path,
+) -> list[_AlignmentRange]:
+    """Use sustained pauses to isolate phrases, keeping connected singing together."""
+    rms = _frame_rms(wav_path)
+    if not len(rms):
+        return []
+    active = np.flatnonzero(rms >= max(100, np.percentile(rms, 90) * 0.12))
+    # Brief consonant gaps, breaths and isolated clicks are not phrase boundaries.
+    spans = [
+        (window.start_ms + int(group[0]) * 20, window.start_ms + (int(group[-1]) + 1) * 20)
+        for group in np.split(active, np.flatnonzero(np.diff(active) > 65) + 1)
+        if len(group) >= 15
+    ]
+    if len(spans) < 2 or len(spans) > len(coarse):
+        return []
+
+    result = []
+    first = 0
+    for i, (start, end) in enumerate(spans):
+        boundary = (end + spans[i + 1][0]) // 2 if i + 1 < len(spans) else window.end_ms
+        stop = first
+        while stop < len(coarse) and coarse[stop]["startMs"] < boundary:
+            stop += 1
+        if first == stop or end - start < (stop - first) * 400:
+            return []
+        result.append(_AlignmentRange(
+            f"repeat-{i:04d}", max(window.start_ms, start - 500), min(window.end_ms, end + 500),
+            window.line_indexes[first:stop], window.tokens_by_line[first:stop],
+        ))
+        first = stop
+    return result if first == len(coarse) else []
+
+
+def _recover_language_break(
+    lines: list[dict],
+    accepted: dict[str, dict],
+    vocal_path: Path,
+    work_dir: Path,
+    ffmpeg: str,
+    mandarin: tuple[Path, Path, Path | None, str, set[str]],
+) -> list[dict]:
+    """Check a missing bilingual pair only when a long pause and a second attack are audible."""
+    positions = [i for i, line in enumerate(lines) if str(line["id"]) in accepted]
+    for left, right in zip(positions, positions[1:]):
+        if right - left != 3:
+            continue
+        start = accepted[str(lines[left]["id"])]["endMs"]
+        end = accepted[str(lines[right]["id"])]["startMs"]
+        if not 8_000 <= end - start <= 60_000:
+            continue
+        texts = [preprocess_lyric_line(str(lines[i].get("text", ""))) for i in (left + 1, left + 2)]
+        if any(text.is_metadata for text in texts):
+            continue
+        languages = [detect_dominant_script([text.core]) for text in texts]
+        if set(languages) != {"en", "zh"}:
+            continue
+        clip = work_dir / "language-break.wav"
+        _extract_segment(ffmpeg, vocal_path, clip, start, end)
+        levels = _frame_rms(clip)
+        if not len(levels):
+            continue
+        active = np.flatnonzero(levels > max(100, np.percentile(levels, 90) * 0.04))
+        restarts = active[1:][np.diff(active) > 150]
+        if not len(restarts) or len(levels) - restarts[-1] < 200:
+            continue
+        first = int(restarts[-1])
+        # Ignore short dips within syllables and require room for both complete lines.
+        smooth = np.convolve(levels[first:], np.ones(10) / 10, "same")
+        quiet = smooth < np.percentile(smooth, 90) * 0.4
+        split = next(
+            (i for i in range(len(quiet) - 100, 100, -1) if quiet[i - 8:i].all() and not quiet[i]),
+            None,
+        )
+        if split is None:
+            continue
+        onset = start + first * 20
+        change = onset + split * 20
+        models = {"zh": mandarin, "en": _resolve_sofa_model("en")}
+        rows = []
+        for index, prepared, lang, attack, stop in zip(
+            (left + 1, left + 2), texts, languages, (onset, change), (change + 200, end),
+        ):
+            root, model, dictionary, g2p, vocabulary = models[lang]
+            tokens = _to_sofa_tokens(prepared.core, vocabulary, lang)
+            if len(tokens) < 2:
+                return []
+            window = _AlignmentRange("line", attack - 500, stop, (index,), (tokens,))
+            segment_dir = work_dir / f"sofa-break-{lang}" / "shadowtick"
+            scores = _infer_ranges([window], segment_dir, ffmpeg, vocal_path, root, model, dictionary, g2p)
+            score = scores.get(window.name, 0.0)
+            candidate = _read_sofa_alignments(window, segment_dir, score, lines)
+            if not candidate or score < 0.5 or abs(candidate[0]["startMs"] - attack) > 400:
+                return []
+            rows.extend(candidate)
+        rows[0]["endMs"] = min(rows[0]["endMs"], rows[1]["startMs"])
+        rows[1]["endMs"] = min(rows[1]["endMs"], end)
+        return rows
+    return []
+
+
+def _recover_english_ending(
+    lines: list[dict],
+    accepted: dict[str, dict],
+    duration_ms: int,
+    vocal_path: Path,
+    work_dir: Path,
+    ffmpeg: str,
+) -> list[dict]:
+    # Identical partial ASR matches cannot identify the ordinal of an outro repeat.
+    # Keep the preceding distinct line fixed and decode the entire run in English.
+    def phrase(index: int) -> str:
+        return preprocess_lyric_line(str(lines[index].get("text", ""))).core.casefold()
+
+    text = phrase(-1)
+    if not re.fullmatch(r"[a-z'’ ,.!?-]+", text) or len(text.split()) < 2:
+        return []
+    first = len(lines) - 1
+    while first > 0 and phrase(first - 1) == text:
+        first -= 1
+    indexes = tuple(range(first, len(lines)))
+    if first == 0 or not 3 <= len(indexes) <= MAX_RANGE_LINES:
+        return []
+    previous = accepted.get(str(lines[first - 1]["id"]))
+    matches = sum(str(lines[i]["id"]) in accepted for i in indexes)
+    if previous is None or not 0 < matches < len(indexes):
+        return []
+    start = int(previous["endMs"])
+    if not 400 * len(indexes) <= duration_ms - start <= MAX_RANGE_DURATION_MS:
+        return []
+
+    root, model, dictionary, g2p, vocabulary = _resolve_sofa_model("en")
+    tokens = _to_english_tokens(text, vocabulary)
+    if not tokens:
+        return []
+    window = _AlignmentRange("outro", start, duration_ms, indexes, (tokens,) * len(indexes))
+    runtime = {}
+    segment_dir = work_dir / "sofa-outro" / "shadowtick"
+    scores = _infer_ranges([window], segment_dir, ffmpeg, vocal_path, root, model, dictionary, g2p, runtime)
+    coarse = _read_sofa_alignments(window, segment_dir, scores.get(window.name, 0.0), lines)
+    if len(coarse) != len(indexes):
+        return []
+    parts = _split_repetitions(window, coarse, segment_dir / "outro.wav")
+    if not parts:
+        return []
+    segment_dir = work_dir / "sofa-repeats" / "shadowtick"
+    scores = _infer_ranges(parts, segment_dir, ffmpeg, vocal_path, root, model, dictionary, g2p, runtime)
+    recovered = []
+    for part in parts:
+        rows = _read_sofa_alignments(part, segment_dir, scores.get(part.name, 0.0), lines)
+        if len(rows) != len(part.line_indexes):
+            return []
+        recovered.extend(rows)
+    if (
+        any(abs(row["startMs"] - old["startMs"]) > 3_000 for row, old in zip(recovered, coarse))
+        or any(a["endMs"] > b["startMs"] for a, b in zip(recovered, recovered[1:]))
+        or recovered[-1]["endMs"] > duration_ms
+    ):
+        return []
+    return recovered
+
+
 def refine_with_sofa(
     vocal_path: Path,
     lines: list[dict],
@@ -499,6 +792,7 @@ def refine_with_sofa(
     activity_start_ms: int = 0,
     activity_end_ms: int | None = None,
     language: str = "zh",
+    words: list[TimedWord] | None = None,
 ) -> tuple[list[dict], list[str], bool]:
     anchor_results = {
         str(anchor["id"]): {
@@ -529,6 +823,9 @@ def refine_with_sofa(
         activity_end_ms,
         language,
     )
+    refine_onsets = language == "zh" and bool(words) and duration_ms > 0
+    if refine_onsets and ranges:
+        ranges = _phrase_windows(ranges, anchors, words, duration_ms)
     if not ranges:
         return (
             list(anchor_results.values()),
@@ -537,35 +834,9 @@ def refine_with_sofa(
         )
 
     segment_dir = work_dir / "sofa-ranges" / "shadowtick"
-    segment_dir.mkdir(parents=True, exist_ok=True)
-    for alignment_range in ranges:
-        _extract_segment(
-            ffmpeg,
-            vocal_path,
-            segment_dir / f"{alignment_range.name}.wav",
-            alignment_range.start_ms,
-            alignment_range.end_ms,
-        )
-        tokens = [token for group in alignment_range.tokens_by_line for token in group]
-        (segment_dir / f"{alignment_range.name}.lab").write_text(
-            " ".join(tokens),
-            encoding="utf-8",
-        )
-
-    _run_sofa_inference(
-        sofa_root,
-        sofa_onnx,
-        segment_dir.parent,
-        dictionary,
-        g2p,
+    confidence_by_name = _infer_ranges(
+        ranges, segment_dir, ffmpeg, vocal_path, sofa_root, sofa_onnx, dictionary, g2p,
     )
-
-    confidence_by_name: dict[str, float] = {}
-    confidence_path = segment_dir / "confidence" / "confidence.csv"
-    if confidence_path.is_file():
-        with confidence_path.open(encoding="utf-8", newline="") as handle:
-            for row in csv.DictReader(handle):
-                confidence_by_name[str(row["name"])] = float(row["confidence"])
 
     accepted = dict(anchor_results)
     rejected_ranges = 0
@@ -576,18 +847,49 @@ def refine_with_sofa(
             confidence_by_name.get(alignment_range.name, 0.0),
             lines,
             anchor_results,
+            refine_onsets=refine_onsets,
         )
-        if not alignments:
+        if not alignments or (
+            alignment_range.unreliable_index is not None
+            and len(alignments) != len(alignment_range.line_indexes)
+        ):
             rejected_ranges += 1
             continue
         for alignment in alignments:
             alignment_id = str(alignment["id"])
             if alignment_id not in anchor_results:
                 accepted[alignment_id] = alignment
+            elif refine_onsets:
+                anchor = anchor_results[alignment_id]
+                onset = alignment["startMs"]
+                delta = onset - anchor["startMs"]
+                weak = alignment_range.unreliable_index
+                recovered = weak is not None and alignment_id == str(lines[weak]["id"])
+                if onset <= alignment_range.start_ms + 80 or onset > anchor["endMs"] - 120:
+                    continue
+                if recovered or (-350 <= delta <= 2_000) or (
+                    anchor["confidence"] < 0.7 and abs(delta) <= 2_500
+                ):
+                    accepted[alignment_id] = {**anchor, "startMs": onset}
 
     warnings: list[str] = []
-    if skipped_lines:
-        warnings.append(f"{skipped_lines} 行超出安全锚点区间，已保留为未打轴状态")
+    try:
+        ending = _recover_english_ending(lines, accepted, duration_ms, vocal_path, work_dir, ffmpeg)
+    except Exception as error:
+        ending = []
+        warnings.append(f"英语重复尾段精修不可用，已保留原锚点：{error}")
+    accepted.update((row["id"], row) for row in ending)
+    if refine_onsets and len(accepted) < len(lines):
+        try:
+            pair = _recover_language_break(
+                lines, accepted, vocal_path, work_dir, ffmpeg,
+                (sofa_root, sofa_onnx, dictionary, g2p, dictionary_words),
+            )
+            accepted.update((row["id"], row) for row in pair)
+        except Exception as error:
+            warnings.append(f"间奏后双语片段精修不可用，已保留相邻锚点：{error}")
+    if skipped_lines and len(accepted) < len(lines):
+        warnings.append("部分歌词不在当前语言模型的可对齐区间，已保留已有锚点")
     if rejected_ranges:
         warnings.append(f"{rejected_ranges} 个 SOFA 区间未通过质量门，未写入其低质量结果")
     vocal_line_count = sum(
@@ -596,7 +898,7 @@ def refine_with_sofa(
     )
     rejected_lines = max(0, vocal_line_count - len(accepted))
     if rejected_lines:
-        warnings.append(f"{rejected_lines} 行未通过可信度检查，保留给手动打轴")
+        warnings.append(f"{rejected_lines} 行未通过强制对齐检查，将尝试在相邻锚点间回填")
 
     sanitized = sanitize_monotonic_alignments(
         lines,

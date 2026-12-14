@@ -887,7 +887,8 @@ class AdversarialAlignmentTests(unittest.TestCase):
             ]
             sofa_calls: list[str] = []
 
-            def fake_sofa(vocal, req_lines, anchors, dur, work, ffmpeg, act_s, act_e, language="zh"):
+            def fake_sofa(vocal, req_lines, anchors, dur, work, ffmpeg, act_s, act_e, language="zh", *, words):
+                self.assertEqual(len(words), len(lines))
                 sofa_calls.append(language)
                 return (
                     [
