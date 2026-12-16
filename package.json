@@ -5,6 +5,11 @@
   "type": "module",
   "main": "desktop/main.cjs",
   "scripts": {
+    "starcode": "starcode",
+    "starcode:docs": "node scripts/starcode/documents.mjs",
+    "starcode:audit": "npm run build && node scripts/starcode/audit.mjs",
+    "starcode:verify": "node scripts/starcode/verify.mjs",
+    "delivery:check": "node scripts/starcode/gate.mjs",
     "dev": "vite",
     "build": "tsc -b && vite build && node scripts/build-agent.mjs",
     "test": "node scripts/check-all.mjs",
@@ -35,6 +40,7 @@
     "@vitejs/plugin-react": "^4.3.3",
     "electron": "^44.0.0",
     "electron-builder": "^26.15.3",
+    "shadowtick-starcode": "file:scripts/starcode",
     "typescript": "^5.6.3",
     "vite": "^5.4.10"
   },

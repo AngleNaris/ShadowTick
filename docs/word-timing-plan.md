@@ -1,3 +1,7 @@
+<!-- starcode:context-document
+{"schemaVersion":1,"id":"word-timing","title":"逐字交互计划","applicability":{"modules":["word-timing"],"paths":["src/components/WordTimingEditor.tsx","src/lib/wordTiming.ts","ai-sidecar/shadowtick_ai/word_alignment.py"]},"dependsOn":["shadowtick"],"sections":[{"id":"plan","title":"产品边界与实施记录","global":true}]}
+-->
+<!-- starcode:section plan -->
 # 精细逐字歌词：可选模式与交互计划
 
 状态：v1.1.0 发布范围包含手动逐字、单行 AI 候选、批量逐行应用、播放时钟与最近记录存储优化。批量任务共用人声分离并复用同语言模型；取消保留已应用行，撤销按已应用行记录。选区应用、范围比例重分配和 ASS 逐字导入仍待后续。发布核验见根目录 `verification.md`，版本说明见 `docs/releases/v1.1.0.md`。2026-10-31 更新。

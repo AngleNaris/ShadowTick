@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "revision": 1,
+  "trust": "detected",
+  "profile": {
+    "version": "1.0",
+    "projectKind": "desktop",
+    "languages": [
+      "JavaScript/TypeScript"
+    ],
+    "frameworks": [
+      "React",
+      "Electron"
+    ],
+    "sourceRoots": [
+      "src"
+    ],
+    "manifests": [
+      "package.json"
+    ],
+    "availableValidation": [
+      "npm run build",
+      "npm run test"
+    ],
+    "uiAssets": "detected",
+    "browserAutomation": "unavailable",
+    "confidence": "high"
+  },
+  "uiLibrary": null,
+  "detectedAt": "2026-12-16T15:29:07.145Z",
+  "lastOperationId": "01M9ZQHDJSFDK0P2SPYJAJYTRY"
+}
